@@ -1013,9 +1013,9 @@ func TestAdaptorRestoresOriginalModelForNativeJSONResponses(t *testing.T) {
 			_, responseErr := (&Adaptor{}).DoResponse(c, advancedCustomHTTPResponse(tc.body), info)
 			require.Nil(t, responseErr)
 			got := recorder.Body.String()
-			assert.Equal(t, clientModel, gjson.Get(got, tc.modelPath).String())
-			assert.Equal(t, "nested-upstream", gjson.Get(got, "extension.model").String())
-			assert.Equal(t, "tool-upstream", gjson.Get(got, "extension.tool.model").String())
+			assert.Equal(t, clientModel, ojson.Get(got, tc.modelPath).String())
+			assert.Equal(t, "nested-upstream", ojson.Get(got, "extension.model").String())
+			assert.Equal(t, "tool-upstream", ojson.Get(got, "extension.tool.model").String())
 			assert.Equal(t, strconv.Itoa(len(recorder.Body.Bytes())), recorder.Header().Get("Content-Length"))
 		})
 	}
@@ -1050,10 +1050,10 @@ func TestAdaptorRestoresOriginalModelForNativeStreams(t *testing.T) {
 			require.Nil(t, responseErr)
 			frames := advancedCustomSSEFrames(recorder.Body.String())
 			for _, i := range tc.modelFrames {
-				assert.Equal(t, clientModel, gjson.Get(frames[i], tc.modelPath).String())
+				assert.Equal(t, clientModel, ojson.Get(frames[i], tc.modelPath).String())
 			}
 			for _, i := range tc.sparseFrames {
-				assert.False(t, gjson.Get(frames[i], tc.modelPath).Exists())
+				assert.False(t, ojson.Get(frames[i], tc.modelPath).Exists())
 			}
 		})
 	}
@@ -1206,7 +1206,7 @@ func TestAdaptorRestoresOriginalModelForConvertedGeminiJSON(t *testing.T) {
 
 	_, responseErr := (&Adaptor{}).DoResponse(c, advancedCustomHTTPResponse(body), info)
 	require.Nil(t, responseErr)
-	assert.Equal(t, clientModel, gjson.Get(recorder.Body.String(), "modelVersion").String())
+	assert.Equal(t, clientModel, ojson.Get(recorder.Body.String(), "modelVersion").String())
 }
 
 func TestAdaptorRestoresOriginalModelForConvertedStream(t *testing.T) {
@@ -1235,11 +1235,11 @@ func TestAdaptorRestoresOriginalModelForConvertedStream(t *testing.T) {
 			require.Nil(t, responseErr)
 			var sawModel bool
 			for _, frame := range advancedCustomSSEFrames(recorder.Body.String()) {
-				if tc.format == types.RelayFormatGemini || gjson.Get(frame, "type").String() == "message_start" || gjson.Get(frame, "response").IsObject() {
+				if tc.format == types.RelayFormatGemini || ojson.Get(frame, "type").String() == "message_start" || ojson.Get(frame, "response").IsObject() {
 					sawModel = true
-					assert.Equal(t, clientModel, gjson.Get(frame, tc.modelPath).String())
+					assert.Equal(t, clientModel, ojson.Get(frame, tc.modelPath).String())
 				} else {
-					assert.False(t, gjson.Get(frame, tc.modelPath).Exists())
+					assert.False(t, ojson.Get(frame, tc.modelPath).Exists())
 				}
 			}
 			assert.True(t, sawModel)
@@ -1269,7 +1269,7 @@ func TestBufferedResponsesToChatRestoresOriginalModel(t *testing.T) {
 
 			_, responseErr := openai.OaiResponsesToChatBufferedStreamHandler(c, info, advancedCustomHTTPResponse(body))
 			require.Nil(t, responseErr)
-			assert.Equal(t, clientModel, gjson.Get(recorder.Body.String(), "model").String())
+			assert.Equal(t, clientModel, ojson.Get(recorder.Body.String(), "model").String())
 		})
 	}
 }
@@ -1295,7 +1295,7 @@ func TestAdaptorLeavesResponseModelUntouchedOutsideRestoreScope(t *testing.T) {
 
 			_, responseErr := (&Adaptor{}).DoResponse(c, advancedCustomHTTPResponse(body), info)
 			require.Nil(t, responseErr)
-			assert.Equal(t, upstreamModel, gjson.Get(recorder.Body.String(), "model").String())
+			assert.Equal(t, upstreamModel, ojson.Get(recorder.Body.String(), "model").String())
 		})
 	}
 }
@@ -1333,7 +1333,7 @@ func advancedCustomSSEFrames(body string) []string {
 	frames := make([]string, 0)
 	for line := range strings.SplitSeq(body, "\n") {
 		data, ok := strings.CutPrefix(line, "data: ")
-		if ok && gjson.Valid(data) {
+		if ok && ojson.Valid(data) {
 			frames = append(frames, data)
 		}
 	}
