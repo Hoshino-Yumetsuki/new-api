@@ -4,9 +4,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -127,6 +127,88 @@ func TestBuildLogLikeConditionUsesClickHouseEscaping(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "lowerUTF8(logs.model_name) LIKE lowerUTF8(?)", condition)
 	assert.Equal(t, `gpt\_4\\mini%`, pattern)
+}
+
+func TestLogAndTaskTextSearchDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSearchMatrixDB(t, dialect)
+			oldLogDB, oldLogType := LOG_DB, common.LogDatabaseType()
+			LOG_DB = db
+			common.SetLogDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				LOG_DB = oldLogDB
+				common.SetLogDatabaseType(oldLogType)
+				initCol()
+			})
+			require.NoError(t, db.AutoMigrate(&Log{}, &AuditLog{}, &Task{}, &Midjourney{}))
+
+			now := time.Now().Unix()
+			require.NoError(t, db.Create(&[]Log{
+				{UserId: 1, Type: LogTypeConsume, CreatedAt: now, Quota: 11, PromptTokens: 3, CompletionTokens: 5, ModelName: "Alpha_Model", Username: "Alice", TokenName: "Key!_100%", RequestId: "req-exact"},
+				{UserId: 2, Type: LogTypeConsume, CreatedAt: now, Quota: 23, PromptTokens: 13, CompletionTokens: 17, ModelName: "AlphaXModel", Username: "Alicia", TokenName: "KeyXX100x", RequestId: "req-exact-extra"},
+			}).Error)
+			for _, filter := range []LogFilter{{ModelName: "PHA_"}, {Username: "LIC"}, {TokenName: "!_100%"}, {ModelName: "alpha%model"}} {
+				logs, total, err := GetUserLogs(1, filter, 0, 10)
+				require.NoError(t, err)
+				assert.Equal(t, int64(1), total)
+				require.Len(t, logs, 1)
+				assert.Equal(t, 1, logs[0].UserId)
+			}
+			_, _, err := GetUserLogs(1, LogFilter{ModelName: "%"}, 0, 10)
+			assert.Error(t, err)
+			logs, total, err := GetUserLogs(1, LogFilter{RequestId: "REQ-EX"}, 0, 10)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), total)
+			assert.Len(t, logs, 1)
+
+			owner := 1
+			stat, err := SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", &owner)
+			require.NoError(t, err)
+			assert.Equal(t, Stat{Quota: 11, Rpm: 1, Tpm: 8}, stat)
+			owner = 2
+			stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", &owner)
+			require.NoError(t, err)
+			assert.Equal(t, Stat{Quota: 23, Rpm: 1, Tpm: 30}, stat)
+			owner = 0
+			stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", &owner)
+			require.NoError(t, err)
+			assert.Equal(t, Stat{}, stat)
+			stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", nil)
+			require.NoError(t, err)
+			assert.Equal(t, Stat{Quota: 34, Rpm: 2, Tpm: 38}, stat)
+			require.NoError(t, db.Create(&[]AuditLog{
+				{EventId: "audit-1", UserId: 1, Username: "Alice!_100%", ActorRole: common.RoleCommonUser},
+				{EventId: "audit-2", UserId: 2, Username: "AliceXX100x", ActorRole: common.RoleRootUser},
+			}).Error)
+			audit, total, err := GetAuditLogs(AuditLogFilter{Username: "ICE!_100%"}, 0, 10, common.RoleAdminUser)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), total)
+			require.Len(t, audit, 1)
+			assert.Equal(t, 1, audit[0].UserId)
+			audit, total, err = GetAuditLogs(AuditLogFilter{Username: "alice", UserId: 1}, 0, 10, common.RoleRootUser)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), total)
+			require.Len(t, audit, 1)
+			assert.Equal(t, 1, audit[0].UserId)
+
+			require.NoError(t, db.Create(&[]Task{{TaskID: "ABC!_100%", UserId: 1}, {TaskID: "ABCXX100x", UserId: 2}}).Error)
+			params := SyncTaskQueryParams{TaskID: "bc!_100%"}
+			assert.Len(t, TaskGetAllTasks(0, 10, params), 1)
+			assert.Equal(t, int64(1), TaskCountAllTasks(params))
+			assert.Len(t, TaskGetAllUserTask(1, 0, 10, params), 1)
+			assert.Zero(t, TaskCountAllUserTask(2, params))
+			assert.Empty(t, TaskGetAllUserTask(2, 0, 10, params))
+			require.NoError(t, db.Create(&[]Midjourney{{MjId: "ABC!_100%", UserId: 1}, {MjId: "ABCXX100x", UserId: 2}}).Error)
+			mjParams := TaskQueryParams{MjID: "bc!_100%"}
+			assert.Len(t, GetAllTasks(0, 10, mjParams), 1)
+			assert.Equal(t, int64(1), CountAllTasks(mjParams))
+			assert.Len(t, GetAllUserTask(1, 0, 10, mjParams), 1)
+			assert.Zero(t, CountAllUserTask(2, mjParams))
+			assert.Empty(t, GetAllUserTask(2, 0, 10, mjParams))
+		})
+	}
 }
 
 func TestEnsureLogRequestId(t *testing.T) {

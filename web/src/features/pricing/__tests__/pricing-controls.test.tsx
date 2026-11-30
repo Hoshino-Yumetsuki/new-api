@@ -25,7 +25,7 @@ import {
   PricingToolbar,
   type PricingToolbarProps,
 } from '../components/pricing-toolbar'
-import { filterByQuotaType } from '../lib/filters'
+import { filterByQuotaType, filterBySearch } from '../lib/filters'
 import type { PricingModel } from '../types'
 
 function toolbarProps(): PricingToolbarProps {
@@ -62,6 +62,23 @@ function toolbarProps(): PricingToolbarProps {
 }
 
 describe('pricing controls', () => {
+  it('matches endpoint fragments case-insensitively in the catalog search', () => {
+    const models = [
+      {
+        id: 1,
+        model_name: 'example',
+        quota_type: 0,
+        model_ratio: 1,
+        completion_ratio: 1,
+        enable_groups: [],
+        supported_endpoint_types: ['openai-response'],
+      },
+    ] satisfies PricingModel[]
+
+    expect(filterBySearch(models, 'RESPONSE')).toEqual(models)
+    expect(filterBySearch(models, 'missing')).toEqual([])
+  })
+
   it.each<{
     name: string
     pricing: Partial<PricingModel>
