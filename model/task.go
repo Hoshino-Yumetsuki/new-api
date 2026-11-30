@@ -324,7 +324,7 @@ func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQ
 	query := DB.Where("user_id = ?", userId)
 
 	if queryParams.TaskID != "" {
-		query = query.Where("task_id = ?", queryParams.TaskID)
+		query = query.Where(searchLikeCondition("task_id"), searchContainsPattern(queryParams.TaskID))
 	}
 	if queryParams.Action != "" {
 		query = query.Where("action = ?", queryParams.Action)
@@ -375,7 +375,7 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 		query = query.Where("user_id in (?)", queryParams.UserIDs)
 	}
 	if queryParams.TaskID != "" {
-		query = query.Where("task_id = ?", queryParams.TaskID)
+		query = query.Where(searchLikeCondition("task_id"), searchContainsPattern(queryParams.TaskID))
 	}
 	if queryParams.Action != "" {
 		query = query.Where("action = ?", queryParams.Action)
@@ -632,7 +632,7 @@ func TaskCountAllTasks(queryParams SyncTaskQueryParams) int64 {
 		query = query.Where("user_id in (?)", queryParams.UserIDs)
 	}
 	if queryParams.TaskID != "" {
-		query = query.Where("task_id = ?", queryParams.TaskID)
+		query = query.Where(searchLikeCondition("task_id"), searchContainsPattern(queryParams.TaskID))
 	}
 	if queryParams.Action != "" {
 		query = query.Where("action = ?", queryParams.Action)
@@ -655,7 +655,7 @@ func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) int64 {
 	var total int64
 	query := DB.Model(&Task{}).Where("user_id = ?", userId)
 	if queryParams.TaskID != "" {
-		query = query.Where("task_id = ?", queryParams.TaskID)
+		query = query.Where(searchLikeCondition("task_id"), searchContainsPattern(queryParams.TaskID))
 	}
 	if queryParams.Action != "" {
 		query = query.Where("action = ?", queryParams.Action)

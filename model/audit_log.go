@@ -152,9 +152,7 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	if filter.UserId > 0 {
 		query = query.Where("user_id = ?", filter.UserId)
 	}
-	if filter.Username != "" {
-		query = query.Where("username = ?", filter.Username)
-	}
+	query = applyLogContainsFilter(query, "username", filter.Username)
 	if filter.Category != "" {
 		query = query.Where("category = ?", filter.Category)
 	}
@@ -164,9 +162,7 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	if filter.ExcludeTokenRef != "" {
 		query = query.Where("token_ref <> ?", filter.ExcludeTokenRef)
 	}
-	if filter.RequestId != "" {
-		query = query.Where("request_id = ?", filter.RequestId)
-	}
+	query = applyLogContainsFilter(query, "request_id", filter.RequestId)
 	if filter.StartTimestamp > 0 {
 		query = query.Where("created_at >= ?", filter.StartTimestamp)
 	}

@@ -26,7 +26,19 @@ func applyExplicitLogTextFilter(tx *gorm.DB, column string, value string) (*gorm
 		}
 		return tx.Where(condition, pattern), nil
 	}
-	return tx.Where(column+" = ?", value), nil
+	return applyLogContainsFilter(tx, column, value), nil
+}
+
+// applyLogContainsFilter uses native substring search in ClickHouse, whose LIKE
+// escape syntax differs from the primary database dialects.
+func applyLogContainsFilter(tx *gorm.DB, column, value string) *gorm.DB {
+	if value == "" {
+		return tx
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return tx.Where("positionCaseInsensitiveUTF8("+column+", ?) > 0", strings.TrimSpace(value))
+	}
+	return tx.Where(searchLikeConditionForDB(column, common.LogDatabaseType()), searchContainsPattern(value))
 }
 
 func buildLogLikeCondition(column string, value string) (string, string, error) {
@@ -35,14 +47,14 @@ func buildLogLikeCondition(column string, value string) (string, string, error) 
 		if err != nil {
 			return "", "", err
 		}
-		return column + " LIKE ?", pattern, nil
+		return "lowerUTF8(" + column + ") LIKE lowerUTF8(?)", pattern, nil
 	}
 
 	pattern, err := sanitizeLikePattern(value)
 	if err != nil {
 		return "", "", err
 	}
-	return column + " LIKE ? ESCAPE '!'", pattern, nil
+	return searchLikeConditionForDB(column, common.LogDatabaseType()), pattern, nil
 }
 
 func sanitizeClickHouseLikePattern(input string) (string, error) {
@@ -503,15 +515,9 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", f.Username); err != nil {
 		return nil, err
 	}
-	if f.TokenName != "" {
-		tx = tx.Where("logs.token_name = ?", f.TokenName)
-	}
-	if f.RequestId != "" {
-		tx = tx.Where("logs.request_id = ?", f.RequestId)
-	}
-	if f.UpstreamRequestId != "" {
-		tx = tx.Where("logs.upstream_request_id = ?", f.UpstreamRequestId)
-	}
+	tx = applyLogContainsFilter(tx, "logs.token_name", f.TokenName)
+	tx = applyLogContainsFilter(tx, "logs.request_id", f.RequestId)
+	tx = applyLogContainsFilter(tx, "logs.upstream_request_id", f.UpstreamRequestId)
 	if f.StartTimestamp != 0 {
 		tx = tx.Where("logs.created_at >= ?", f.StartTimestamp)
 	}
@@ -690,22 +696,28 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, userId *int) (stat Stat, err error) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
 
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
-		return stat, err
+	if userId != nil {
+		if *userId <= 0 {
+			return stat, nil
+		}
+		tx = tx.Where("user_id = ?", *userId)
+		rpmTpmQuery = rpmTpmQuery.Where("user_id = ?", *userId)
+	} else {
+		if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
+			return stat, err
+		}
+		if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
+			return stat, err
+		}
 	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-		return stat, err
-	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-		rpmTpmQuery = rpmTpmQuery.Where("token_name = ?", tokenName)
-	}
+	tx = applyLogContainsFilter(tx, "token_name", tokenName)
+	rpmTpmQuery = applyLogContainsFilter(rpmTpmQuery, "token_name", tokenName)
 	if startTimestamp != 0 {
 		tx = tx.Where("created_at >= ?", startTimestamp)
 	}

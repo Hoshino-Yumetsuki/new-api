@@ -977,8 +977,8 @@ func verifyAuditJSONStorage(t *testing.T) {
 			assert.NotNil(t, entries[0].Other.AuditInfo)
 		}
 	}
-	model.RecordAuditLog(nil, model.AuditLog{ActorRole: common.RoleCommonUser, UserId: 1, Username: "json-owner", RequestId: "matrix-json-empty", Other: model.AuditOther{}})
-	entries, _, err = model.GetAuditLogs(model.AuditLogFilter{RequestId: "matrix-json-empty"}, 0, 20, common.RoleRootUser)
+	model.RecordAuditLog(nil, model.AuditLog{ActorRole: common.RoleCommonUser, UserId: 1, Username: "json-owner", RequestId: "matrix-empty-json", Other: model.AuditOther{}})
+	entries, _, err = model.GetAuditLogs(model.AuditLogFilter{RequestId: "matrix-empty-json"}, 0, 20, common.RoleRootUser)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	empty, err := common.Marshal(entries[0].Other)

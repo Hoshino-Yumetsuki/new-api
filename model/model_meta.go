@@ -190,6 +190,7 @@ func GetConfiguredModelChannels() (map[string][]int, error) {
 // SearchModelsWithChannels augments metadata with concrete configured names.
 // Synthetic rows never persist and never affect the public pricing catalog.
 func SearchModelsWithChannels(keyword, vendor, status, syncOfficial string, offset, limit int) ([]*Model, int64, error) {
+	keyword = strings.TrimSpace(keyword)
 	records, _, err := SearchModels(keyword, vendor, status, syncOfficial, 0, -1)
 	if err != nil {
 		return nil, 0, err
@@ -487,14 +488,14 @@ func SearchModels(keyword string, vendor string, status string, syncOfficial str
 	var models []*Model
 	db := DB.Model(&Model{})
 	if keyword != "" {
-		like := "%" + keyword + "%"
-		db = db.Where("model_name LIKE ? OR description LIKE ? OR tags LIKE ?", like, like, like)
+		like := searchContainsPattern(keyword)
+		db = db.Where(searchLikeCondition("models.model_name")+" OR "+searchLikeCondition("models.description")+" OR "+searchLikeCondition("models.tags"), like, like, like)
 	}
 	if vendor != "" {
 		if vid, err := strconv.Atoi(vendor); err == nil {
 			db = db.Where("models.vendor_id = ?", vid)
 		} else {
-			db = db.Joins("JOIN vendors ON vendors.id = models.vendor_id").Where("vendors.name LIKE ?", "%"+vendor+"%")
+			db = db.Joins("JOIN vendors ON vendors.id = models.vendor_id").Where(searchLikeCondition("vendors.name"), searchContainsPattern(vendor))
 		}
 	}
 	if statusValue, ok := parseModelStatusFilter(status); ok {

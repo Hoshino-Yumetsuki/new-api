@@ -111,7 +111,7 @@ func TestBuildLogLikeConditionUsesStandardEscape(t *testing.T) {
 	condition, pattern, err := buildLogLikeCondition("logs.model_name", "gpt_4%")
 
 	require.NoError(t, err)
-	assert.Equal(t, "logs.model_name LIKE ? ESCAPE '!'", condition)
+	assert.Equal(t, "search_lower(logs.model_name) LIKE search_lower(?) ESCAPE '!'", condition)
 	assert.Equal(t, "gpt!_4%", pattern)
 }
 
@@ -125,7 +125,7 @@ func TestBuildLogLikeConditionUsesClickHouseEscaping(t *testing.T) {
 	condition, pattern, err := buildLogLikeCondition("logs.model_name", `gpt_4\mini%`)
 
 	require.NoError(t, err)
-	assert.Equal(t, "logs.model_name LIKE ?", condition)
+	assert.Equal(t, "lowerUTF8(logs.model_name) LIKE lowerUTF8(?)", condition)
 	assert.Equal(t, `gpt\_4\\mini%`, pattern)
 }
 

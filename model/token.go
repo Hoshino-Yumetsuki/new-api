@@ -169,40 +169,58 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 		offset = 0
 	}
 
-	if token != "" {
-		token = strings.TrimPrefix(token, "sk-")
+	keyword = strings.TrimSpace(keyword)
+	token = strings.TrimSpace(token)
+	if len(token) >= 3 && strings.EqualFold(token[:3], "sk-") {
+		token = token[3:]
+		if token == "" {
+			return []*Token{}, 0, nil
+		}
 	}
 
-	// 超量用户（令牌数超过上限）只允许精确搜索，禁止模糊搜索
 	maxTokens := operation_setting.GetMaxUserTokens()
-	hasFuzzy := strings.Contains(keyword, "%") || strings.Contains(token, "%")
-	if hasFuzzy {
+	exactOnly := false
+	if keyword != "" || token != "" {
 		count, err := CountUserTokens(userId)
 		if err != nil {
 			common.SysLog(common.LogText("failed to count user tokens: %s", err.Error()))
 			return nil, 0, common.NewMessage("Failed to get the token count")
 		}
-		if int(count) > maxTokens {
+		exactOnly = count > int64(maxTokens)
+		if exactOnly && (strings.Contains(keyword, "%") || strings.Contains(token, "%")) {
 			return nil, 0, common.NewMessage("Token count exceeds the limit. Only exact search is allowed, do not use the % wildcard")
 		}
 	}
 
 	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
-
-	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {
-		keywordPattern, err := sanitizeLikePattern(keyword)
+		pattern, err := searchWildcardOrContainsPattern(keyword)
 		if err != nil {
 			return nil, 0, err
 		}
-		baseQuery = baseQuery.Where("name LIKE ? ESCAPE '!'", keywordPattern)
+		if exactOnly {
+			pattern = searchLiteralEscaper.Replace(keyword)
+		}
+		baseQuery = baseQuery.Where(searchLikeCondition("name"), pattern)
 	}
 	if token != "" {
-		tokenPattern, err := sanitizeLikePattern(token)
-		if err != nil {
-			return nil, 0, err
+		// A list reader may not have permission to reveal a key. Permit a
+		// full-key lookup, but only match fragments visible in MaskTokenKey.
+		condition := searchLikeCondition(commonKeyCol)
+		args := []any{searchLiteralEscaper.Replace(token)}
+		if !exactOnly {
+			pattern, err := searchWildcardOrContainsPattern(token)
+			if err != nil {
+				return nil, 0, err
+			}
+			length := "LENGTH(" + commonKeyCol + ")"
+			visible := "(CASE WHEN " + length + " > 8 THEN 4 ELSE 2 END)"
+			prefix := "SUBSTR(" + commonKeyCol + ", 1, " + visible + ")"
+			suffix := "SUBSTR(" + commonKeyCol + ", " + length + " - " + visible + " + 1)"
+			condition += " OR (" + length + " > 4 AND (" + searchLikeCondition(prefix) + " OR " + searchLikeCondition(suffix) + "))"
+			args = append(args, pattern, pattern)
 		}
-		baseQuery = baseQuery.Where(commonKeyCol+" LIKE ? ESCAPE '!'", tokenPattern)
+		baseQuery = baseQuery.Where("("+condition+")", args...)
 	}
 
 	// 先查匹配总数（用于分页，受 maxTokens 上限保护，避免全表 COUNT）
