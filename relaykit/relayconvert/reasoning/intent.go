@@ -3,6 +3,7 @@ package reasoning
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -433,7 +434,7 @@ func FromOpenAIChat(req *dto.GeneralOpenAIRequest) (Intent, []types.ConversionDi
 		BudgetSource:    SourcePivot,
 	}
 	if req.ReasoningEffort != "" {
-		pivotEffort := EffectiveEffort(pivot)
+		pivotEffort := OpenAIEffort(req.Model, pivot)
 		if Effort(req.ReasoningEffort) == pivotEffort {
 			intent.Effort = ""
 			intent.Mode = ModeUnset
@@ -458,7 +459,7 @@ func ApplyToOpenAIChat(req *dto.GeneralOpenAIRequest, intent Intent) error {
 		return err
 	}
 
-	if effort := EffectiveEffort(intent); effort != "" {
+	if effort := OpenAIEffort(req.Model, intent); effort != "" {
 		req.ReasoningEffort = string(effort)
 	}
 
@@ -486,10 +487,10 @@ func ApplyToOpenAIResponses(req *dto.OpenAIResponsesRequest, intent Intent) erro
 		return err
 	}
 
-	if effort := EffectiveEffort(intent); effort != "" {
-		summary := "detailed"
-		if effort == EffortNone || (intent.IncludeThoughts != nil && !*intent.IncludeThoughts) {
-			summary = ""
+	if effort := OpenAIEffort(req.Model, intent); effort != "" {
+		summary := ""
+		if effort != EffortNone && intent.IncludeThoughts != nil && *intent.IncludeThoughts {
+			summary = "detailed"
 		}
 		req.Reasoning = &dto.Reasoning{
 			Effort:  string(effort),
@@ -545,7 +546,7 @@ func FromOpenAIResponses(req *dto.OpenAIResponsesRequest) (Intent, []types.Conve
 		BudgetSource:    SourcePivot,
 	}
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
-		pivotEffort := EffectiveEffort(pivot)
+		pivotEffort := OpenAIEffort(req.Model, pivot)
 		if Effort(req.Reasoning.Effort) == pivotEffort {
 			intent.Effort = ""
 			intent.Mode = ModeUnset
@@ -571,7 +572,7 @@ func FromClaude(req *dto.ClaudeRequest) (Intent, []types.ConversionDiagnostic, e
 			intent.Mode = ModeEnabled
 		case "adaptive":
 			intent.Mode = ModeAdaptive
-		case "disabled":
+		case "disabled", "between_tools":
 			intent.Mode = ModeDisabled
 			intent.Effort = EffortNone
 		default:
@@ -609,6 +610,35 @@ func FromClaude(req *dto.ClaudeRequest) (Intent, []types.ConversionDiagnostic, e
 			intent.Effort = effort
 		}
 	}
+	// A per-message effort applies immediately after new user input, otherwise
+	// from the next user turn with new input (tool-result-only turns do not
+	// activate it). Keep a pending value separately for unfinished histories.
+	var pending Effort
+	for index := range req.Messages {
+		message := &req.Messages[index]
+		if message.Role == "system" && len(message.OutputConfig) > 0 {
+			var output dto.OutputConfigForEffort
+			if err := kitutil.Unmarshal(message.OutputConfig, &output); err != nil {
+				return Intent{}, nil, fmt.Errorf("invalid Claude messages[%d].output_config: %w", index, err)
+			}
+			if output.Effort != "" {
+				effort, err := ParseEffort(output.Effort)
+				if err != nil {
+					return Intent{}, nil, err
+				}
+				if index > 0 && claudeTurnHasNewInput(&req.Messages[index-1]) {
+					intent.Effort = effort
+					pending = ""
+				} else {
+					pending = effort
+				}
+			}
+		}
+		if pending != "" && claudeTurnHasNewInput(message) {
+			intent.Effort = pending
+			pending = ""
+		}
+	}
 	if intent.Mode == ModeDisabled && intent.Effort != "" && intent.Effort != EffortNone {
 		return intent, diagnostics, nil
 	}
@@ -617,6 +647,17 @@ func FromClaude(req *dto.ClaudeRequest) (Intent, []types.ConversionDiagnostic, e
 		return Intent{}, nil, err
 	}
 	return normalized, append(diagnostics, normalizeDiagnostics...), nil
+}
+
+func claudeTurnHasNewInput(message *dto.ClaudeMessage) bool {
+	if message.Role != "user" {
+		return false
+	}
+	if message.IsStringContent() {
+		return message.GetStringContent() != ""
+	}
+	blocks, _ := message.ParseContent()
+	return slices.ContainsFunc(blocks, func(block dto.ClaudeMediaMessage) bool { return block.Type != "tool_result" })
 }
 
 // FromGemini reads a native thinkingConfig. A config carrying both a budget
