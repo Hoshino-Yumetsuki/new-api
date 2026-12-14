@@ -218,12 +218,50 @@ it('respects hidden columns and omits admin fields in the self view', () => {
   expect(screen.queryByText('enterprise-production')).not.toBeInTheDocument()
 })
 
-it('keeps input, output and cache quantities readable without empty metric cells', () => {
+it('shows the cache hit rate alongside input, output and cache quantities', () => {
   renderLogs()
   expect(screen.getByText('Input')).toBeVisible()
   expect(screen.getByText('Output')).toBeVisible()
   expect(screen.getByText(/300/)).toBeVisible()
   expect(screen.getByText('Cache ↑ 200')).toBeVisible()
+  expect(
+    within(screen.getByText('Cache Hit Rate')).getByText('25.0%')
+  ).toBeVisible()
+})
+
+it('shows the Anthropic cache hit rate in the self view even when token counts are hidden', () => {
+  renderLogs({
+    admin: false,
+    visibility: { prompt_tokens: false },
+    logs: [
+      {
+        ...log,
+        prompt_tokens: 0,
+        other: JSON.stringify({
+          usage_semantic: 'anthropic',
+          cache_tokens: 75,
+          cache_creation_tokens_5m: 20,
+          cache_creation_tokens_1h: 5,
+        }),
+      },
+    ],
+  })
+  expect(screen.queryByText('Input')).not.toBeInTheDocument()
+  expect(screen.getByText('75.0%')).toBeVisible()
+})
+
+it('keeps token counts visible when the cache hit rate column is hidden', () => {
+  renderLogs({ visibility: { cache_hit_rate: false } })
+  expect(screen.getByText('Input')).toBeVisible()
+  expect(screen.queryByText('Cache Hit Rate')).not.toBeInTheDocument()
+  expect(screen.queryByText('25.0%')).not.toBeInTheDocument()
+})
+
+it('shows a dash for token usage without a cache hit', () => {
+  renderLogs({ logs: [{ ...log, other: '{}' }] })
+  expect(
+    within(screen.getByText('Cache Hit Rate')).getByText('—')
+  ).toBeVisible()
 })
 
 it('shows the established empty state when no logs exist', () => {
@@ -282,6 +320,7 @@ it('omits unused token and throughput placeholders for async jobs', () => {
   })
   expect(screen.getByText('Async')).toBeVisible()
   expect(screen.queryByText('Input')).not.toBeInTheDocument()
+  expect(screen.queryByText('Cache Hit Rate')).not.toBeInTheDocument()
   const timing = screen
     .getByRole('button', { name: /^Time:/ })
     .closest('[data-slot="log-time-and-timing"]')
