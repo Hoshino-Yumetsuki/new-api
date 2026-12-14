@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
 )
@@ -60,10 +61,9 @@ func validGroupName(name string) bool {
 	return name != "" && name == strings.TrimSpace(name) && utf8.RuneCountInString(name) <= 64 && name != "auto" && !strings.Contains(name, ",") && !strings.HasPrefix(name, "+:") && !strings.HasPrefix(name, "-:") && !strings.ContainsFunc(name, unicode.IsControl)
 }
 
-func groupHasLiveReferences(tx *gorm.DB, group string) (bool, error) {
+func groupHasBlockingReferences(tx *gorm.DB, group string) (bool, error) {
 	queries := []*gorm.DB{
 		tx.Model(&User{}).Select("id").Where(commonGroupCol+" = ?", group).Limit(1),
-		tx.Model(&Token{}).Select("id").Where(commonGroupCol+" = ?", group).Limit(1),
 		ApplyChannelGroupFilter(tx.Model(&Channel{}).Select("id"), group).Limit(1),
 		tx.Model(&SubscriptionPlan{}).Select("id").Where("upgrade_group = ? OR downgrade_group = ?", group, group).Limit(1),
 		tx.Model(&UserSubscription{}).Select("id").Where("upgrade_group = ? OR prev_user_group = ? OR downgrade_group = ?", group, group, group).Limit(1),
@@ -121,11 +121,11 @@ func UpdateGroupSettings(request GroupSettingsRequest) (GroupRenameResult, error
 		for _, option := range options {
 			currentOptions[option.Key] = option.Value
 		}
-		finalOptions = make(map[string]string, len(request.Options)+6)
+		finalOptions = make(map[string]string, len(request.Options)+8)
 		for key, value := range request.Options {
 			finalOptions[key] = value
 		}
-		for _, key := range []string{"GroupRatio", "TopupGroupRatio", "UserUsableGroups", "GroupGroupRatio", "AutoGroups", "ModelRequestRateLimitGroup", "group_ratio_setting.group_special_usable_group"} {
+		for _, key := range []string{"GroupRatio", "TopupGroupRatio", "UserUsableGroups", "GroupGroupRatio", "AutoGroups", "AutoGroupEnabled", "DefaultUseAutoGroup", "ModelRequestRateLimitGroup", "group_ratio_setting.group_special_usable_group"} {
 			if _, submitted := finalOptions[key]; !submitted {
 				if value, exists := currentOptions[key]; exists {
 					finalOptions[key] = value
@@ -240,6 +240,7 @@ func UpdateGroupSettings(request GroupSettingsRequest) (GroupRenameResult, error
 				return fmt.Errorf("invalid group name: %s", group)
 			}
 		}
+		var deletedGroups []string
 		for group := range currentGroups {
 			if _, remains := submittedGroups[group]; remains {
 				continue
@@ -247,13 +248,14 @@ func UpdateGroupSettings(request GroupSettingsRequest) (GroupRenameResult, error
 			if _, renamed := renamed[group]; renamed {
 				continue
 			}
-			hasReferences, err := groupHasLiveReferences(tx, group)
+			hasReferences, err := groupHasBlockingReferences(tx, group)
 			if err != nil {
 				return err
 			}
 			if hasReferences {
 				return fmt.Errorf("group deletion requires explicit rename: %s", group)
 			}
+			deletedGroups = append(deletedGroups, group)
 		}
 		for from, to := range renamed {
 			if _, exists := currentGroups[from]; !exists {
@@ -386,6 +388,13 @@ func UpdateGroupSettings(request GroupSettingsRequest) (GroupRenameResult, error
 				result.Channels++
 			}
 		}
+		if len(deletedGroups) > 0 {
+			count, err := resetDeletedGroupTokens(tx, deletedGroups, finalOptions)
+			if err != nil {
+				return err
+			}
+			result.Tokens += count
+		}
 		return nil
 	})
 	if err != nil {
@@ -414,4 +423,42 @@ func UpdateGroupSettings(request GroupSettingsRequest) (GroupRenameResult, error
 	}
 	InitChannelCache()
 	return result, nil
+}
+
+func resetDeletedGroupTokens(tx *gorm.DB, groups []string, options map[string]string) (int, error) {
+	// Match the new-token form: inherit the user's group unless Auto is the default.
+	common.OptionMapRWMutex.RLock()
+	autoEnabled, defaultAuto := setting.AutoGroupEnabled, setting.DefaultUseAutoGroup
+	common.OptionMapRWMutex.RUnlock()
+	if value, ok := options["AutoGroupEnabled"]; ok {
+		autoEnabled = value == "true"
+	}
+	if value, ok := options["DefaultUseAutoGroup"]; ok {
+		defaultAuto = value == "true"
+	}
+	group := ""
+	if autoEnabled && defaultAuto {
+		group = "auto"
+	}
+
+	column := commonGroupCol
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		// Group names are case-sensitive even on case-insensitive MySQL databases.
+		column = "CAST(" + column + " AS BINARY)"
+	}
+	if common.RedisEnabled {
+		var tokens []Token
+		if err := lockForUpdate(tx).Select(commonKeyCol).Where(column+" IN ?", groups).Find(&tokens).Error; err != nil {
+			return 0, err
+		}
+		if err := invalidateTokensCache(tokens); err != nil {
+			return 0, err
+		}
+	}
+	reset := tx.Model(&Token{}).Where(column+" IN ?", groups).Updates(map[string]any{
+		"group":             group,
+		"cross_group_retry": group == "auto",
+		"auto_groups":       "",
+	})
+	return int(reset.RowsAffected), reset.Error
 }

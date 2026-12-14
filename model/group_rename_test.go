@@ -1,10 +1,12 @@
 package model
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -90,14 +92,140 @@ func TestUpdateGroupSettingsAllowsUnpairedDeletionWithoutReferences(t *testing.T
 	assert.JSONEq(t, `{}`, requireOptionValue(t, db, "GroupRatio"))
 }
 
+func TestUpdateGroupSettingsResetsDeletedTokenGroups(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSearchMatrixDB(t, dialect)
+			require.NoError(t, db.AutoMigrate(&Option{}, &SubscriptionPlan{}, &UserSubscription{}, &Ability{}))
+			previousOptions, previousRatios := common.OptionMap, ratio_setting.GroupRatio2JSONString()
+			previousEnabled, previousDefault := setting.AutoGroupEnabled, setting.DefaultUseAutoGroup
+			t.Cleanup(func() {
+				common.OptionMap = previousOptions
+				setting.AutoGroupEnabled, setting.DefaultUseAutoGroup = previousEnabled, previousDefault
+				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousRatios))
+			})
+			common.OptionMap = make(map[string]string)
+			setting.AutoGroupEnabled, setting.DefaultUseAutoGroup = false, false
+			useUserCacheMiniRedis(t)
+			require.NoError(t, db.Create(&[]Option{
+				{Key: "GroupRatio", Value: `{"codex_luna":1,"Codex_luna":1,"other":1,"team":1}`},
+				{Key: "AutoGroupEnabled", Value: "true"},
+				{Key: "DefaultUseAutoGroup", Value: "false"},
+			}).Error)
+			require.NoError(t, db.Create(&User{Id: 1, Username: "owner", Group: "team"}).Error)
+			tokens := []Token{
+				{UserId: 1, Key: "direct", Group: "codex_luna", UnlimitedQuota: true, ModelLimitsEnabled: true, ModelLimits: "m"},
+				{UserId: 1, Key: "expired", Group: "other", ExpiredTime: 1, UnlimitedQuota: true},
+				{UserId: 1, Key: "distinct", Group: "Codex_luna"},
+				{UserId: 1, Key: "custom", Group: "auto", AutoGroups: `["team"]`},
+			}
+			require.NoError(t, db.Create(&tokens).Error)
+			require.NoError(t, cacheSetTokenForTest(tokens[0]))
+			before, err := cacheGetTokenByKey("direct")
+			require.NoError(t, err)
+			require.Equal(t, "codex_luna", before.Group)
+
+			result, err := UpdateGroupSettings(GroupSettingsRequest{Options: map[string]string{
+				"GroupRatio": `{"Codex_luna":1,"team":1}`, "DefaultUseAutoGroup": "true",
+			}})
+			require.NoError(t, err)
+			assert.Equal(t, 2, result.Tokens)
+			assert.JSONEq(t, `{"Codex_luna":1,"team":1}`, requireOptionValue(t, db, "GroupRatio"))
+			direct, err := ValidateUserToken("direct")
+			require.NoError(t, err)
+			assert.Equal(t, "auto", direct.Group)
+			assert.True(t, direct.CrossGroupRetry)
+			assert.Empty(t, direct.AutoGroups)
+			assert.True(t, direct.ModelLimitsEnabled)
+			assert.Equal(t, "m", direct.ModelLimits)
+			expired, err := ValidateUserToken("expired")
+			require.ErrorIs(t, err, ErrTokenInvalid)
+			require.NotNil(t, expired)
+			assert.Equal(t, "auto", expired.Group)
+			distinct, err := GetTokenByKey("distinct", true)
+			require.NoError(t, err)
+			assert.Equal(t, "Codex_luna", distinct.Group)
+			custom, err := GetTokenByKey("custom", true)
+			require.NoError(t, err)
+			assert.JSONEq(t, `["team"]`, custom.AutoGroups)
+
+			result, err = UpdateGroupSettings(GroupSettingsRequest{Options: map[string]string{
+				"GroupRatio": `{"team":1}`, "DefaultUseAutoGroup": "false",
+			}})
+			require.NoError(t, err)
+			assert.Equal(t, 1, result.Tokens)
+			distinct, err = GetTokenByKey("distinct", false)
+			require.NoError(t, err)
+			assert.Empty(t, distinct.Group)
+			assert.False(t, distinct.CrossGroupRetry)
+		})
+	}
+}
+
+func TestUpdateGroupSettingsDeletionAndRename(t *testing.T) {
+	db := useInitialGroupSettingsDB(t)
+	previousEnabled, previousDefault := setting.AutoGroupEnabled, setting.DefaultUseAutoGroup
+	t.Cleanup(func() { setting.AutoGroupEnabled, setting.DefaultUseAutoGroup = previousEnabled, previousDefault })
+	setting.AutoGroupEnabled, setting.DefaultUseAutoGroup = true, true
+	require.NoError(t, db.Create(&[]Token{
+		{UserId: 1, Key: "removed", Group: "vip", Status: common.TokenStatusDisabled, CrossGroupRetry: true, AutoGroups: `["vip"]`},
+		{UserId: 1, Key: "renamed", Group: "default"},
+	}).Error)
+	result, err := UpdateGroupSettings(GroupSettingsRequest{
+		Options: map[string]string{"GroupRatio": `{"team":1}`, "AutoGroupEnabled": "false"},
+		Renames: []GroupRename{{From: "default", To: "team"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Tokens)
+	removed, err := GetTokenByKey("removed", true)
+	require.NoError(t, err)
+	assert.Empty(t, removed.Group)
+	assert.False(t, removed.CrossGroupRetry)
+	assert.Empty(t, removed.AutoGroups)
+	assert.Equal(t, common.TokenStatusDisabled, removed.Status)
+	renamed, err := GetTokenByKey("renamed", true)
+	require.NoError(t, err)
+	assert.Equal(t, "team", renamed.Group)
+}
+
 func TestUpdateGroupSettingsRejectsDeletionWithLiveReferences(t *testing.T) {
-	db := useFrontendOptionMigrationDB(t)
-	require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &Channel{}, &Ability{}, &SubscriptionPlan{}, &UserSubscription{}))
-	require.NoError(t, db.Create(&Option{Key: "GroupRatio", Value: `{"old":1}`}).Error)
-	require.NoError(t, db.Create(&Channel{Id: 1001, Group: "old", Models: "gpt-4", Status: 1}).Error)
-	_, err := UpdateGroupSettings(GroupSettingsRequest{Options: map[string]string{"GroupRatio": `{}`}})
-	require.EqualError(t, err, "group deletion requires explicit rename: old")
-	assert.JSONEq(t, `{"old":1}`, requireOptionValue(t, db, "GroupRatio"))
+	for name, reference := range map[string]any{
+		"user":         &User{Username: "member", Group: "old"},
+		"channel":      &Channel{Group: "other,old", Models: "gpt-4", Status: 1},
+		"plan":         &SubscriptionPlan{DowngradeGroup: "old"},
+		"subscription": &UserSubscription{PrevUserGroup: "old"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := useInitialGroupSettingsDB(t)
+			require.NoError(t, db.Create(&Option{Key: "GroupRatio", Value: `{"old":1}`}).Error)
+			require.NoError(t, db.Create(reference).Error)
+			require.NoError(t, db.Create(&Token{Key: "blocked", Group: "old"}).Error)
+			_, err := UpdateGroupSettings(GroupSettingsRequest{Options: map[string]string{"GroupRatio": `{}`}})
+			require.EqualError(t, err, "group deletion requires explicit rename: old")
+			assert.JSONEq(t, `{"old":1}`, requireOptionValue(t, db, "GroupRatio"))
+			token, err := GetTokenByKey("blocked", true)
+			require.NoError(t, err)
+			assert.Equal(t, "old", token.Group)
+		})
+	}
+}
+
+func TestUpdateGroupSettingsRollsBackFailedTokenReset(t *testing.T) {
+	db := useInitialGroupSettingsDB(t)
+	require.NoError(t, db.Create(&Token{Key: "rollback", Group: "vip"}).Error)
+	failure := errors.New("token update failed")
+	require.NoError(t, db.Callback().Update().After("gorm:update").Register("fail_token_reset", func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" {
+			tx.AddError(failure)
+		}
+	}))
+	_, err := UpdateGroupSettings(GroupSettingsRequest{Options: map[string]string{"GroupRatio": `{"default":1}`}})
+	require.ErrorIs(t, err, failure)
+	requireOptionMissing(t, db, "GroupRatio")
+	assert.JSONEq(t, `{"default":1,"vip":1}`, ratio_setting.GroupRatio2JSONString())
+	token, err := GetTokenByKey("rollback", true)
+	require.NoError(t, err)
+	assert.Equal(t, "vip", token.Group)
 }
 
 func TestUpdateGroupSettingsRejectsInvalidRename(t *testing.T) {
