@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -132,6 +134,130 @@ func TestHasOpenAIStreamOutput(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, hasOpenAIStreamOutput(tt.data))
+		})
+	}
+}
+
+func TestOpenAIStreamDeliversDeltaBeforeNextEvent(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	for _, upstream := range []struct {
+		name   string
+		handle func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		first  string
+		finish string
+	}{
+		{
+			name:   "chat",
+			handle: OaiStreamHandler,
+			first:  `data: {"id":"chat-1","choices":[{"index":0,"delta":{"content":"hello"}}]}`,
+			finish: `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}` + "\n\ndata: [DONE]",
+		},
+		{
+			name:   "responses",
+			handle: OaiResponsesToChatStreamHandler,
+			first:  `data: {"type":"response.output_text.delta","output_index":0,"delta":"hello"}`,
+			finish: `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`,
+		},
+	} {
+		for _, client := range []struct {
+			format types.RelayFormat
+			delta  string
+			end    string
+		}{
+			{types.RelayFormatOpenAI, `"content":"hello"`, "data: [DONE]"},
+			{types.RelayFormatClaude, `"text":"hello"`, "event: message_stop"},
+			{types.RelayFormatGemini, `"text":"hello"`, `"finishReason":"STOP"`},
+		} {
+			t.Run(upstream.name+"/"+string(client.format), func(t *testing.T) {
+				// Hold back the next event until the HTTP client reads a complete
+				// delta. Keep the pipe open even after the protocol terminal.
+				pr, pw := io.Pipe()
+				body := struct {
+					io.Reader
+					io.Closer
+				}{io.MultiReader(strings.NewReader(upstream.first+"\n\n"), pr), pr}
+				gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					c, _ := gin.CreateTestContext(w)
+					c.Request = r
+					info := &relaycommon.RelayInfo{
+						ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+						RelayMode:   relayconstant.RelayModeChatCompletions, RelayFormat: client.format,
+						IsStream: true, DisablePing: true, ShouldIncludeUsage: true,
+					}
+					usage, apiErr := upstream.handle(c, info, &http.Response{Body: body})
+					assert.Nil(t, apiErr)
+					if assert.NotNil(t, usage) {
+						assert.Equal(t, 5, usage.TotalTokens)
+					}
+				}))
+				defer gateway.Close()
+				defer pw.Close()
+
+				httpClient := &http.Client{Timeout: 3 * time.Second}
+				resp, err := httpClient.Post(gateway.URL, "application/json", nil)
+				require.NoError(t, err, "no response before the next upstream event")
+				defer resp.Body.Close()
+				reader := bufio.NewReader(resp.Body)
+				var received strings.Builder
+				for !strings.Contains(received.String(), client.delta) || !strings.HasSuffix(received.String(), "\n\n") {
+					line, err := reader.ReadString('\n')
+					require.NoError(t, err, "missing delta before the next upstream event")
+					received.WriteString(line)
+				}
+				assert.NotContains(t, received.String(), client.end)
+				_, err = io.WriteString(pw, upstream.finish+"\n\n")
+				require.NoError(t, err)
+				final, err := io.ReadAll(reader)
+				require.NoError(t, err, "the terminal event must finish the stream without upstream EOF")
+				received.Write(final)
+				assert.Equal(t, 1, strings.Count(received.String(), client.delta))
+				assert.Equal(t, 1, strings.Count(received.String(), client.end))
+				if client.format == types.RelayFormatClaude {
+					assert.Equal(t, 1, strings.Count(received.String(), "event: message_start"))
+				}
+			})
+		}
+	}
+}
+
+func TestOaiStreamHandlerFinalDeltaAndUsage(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	const final = `data: {"id":"chat-1","choices":[{"index":0,"delta":{"content":"last"},"finish_reason":"stop"}]}`
+	const usage = `"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}`
+	for _, tt := range []struct {
+		name   string
+		format types.RelayFormat
+		frames string
+		end    string
+	}{
+		{"mixed usage", types.RelayFormatOpenAI, strings.TrimSuffix(final, "}") + "," + usage + "}", `"finish_reason":"stop"`},
+		{"penultimate usage", types.RelayFormatOpenAI, final + "\n\ndata: {\"choices\":[]," + usage + "}\n\ndata: {\"choices\":[]}", `"finish_reason":"stop"`},
+		{"claude without usage", types.RelayFormatClaude, final, "event: message_stop"},
+		{"gemini without usage", types.RelayFormatGemini, final, `"finishReason":"STOP"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, tt.frames+"\n\ndata: [DONE]\n\n", true)
+			info.RelayMode = relayconstant.RelayModeChatCompletions
+			info.RelayFormat = tt.format
+			info.ShouldIncludeUsage = false
+			got, apiErr := OaiStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, got)
+			body := recorder.Body.String()
+			assert.Equal(t, 1, strings.Count(body, `"last"`))
+			assert.Equal(t, 1, strings.Count(body, tt.end))
+			if tt.format == types.RelayFormatOpenAI {
+				assert.Equal(t, 9, got.TotalTokens)
+				assert.NotContains(t, body, `"usage"`)
+				assert.Equal(t, 1, strings.Count(body, "data: [DONE]"))
+			}
 		})
 	}
 }
