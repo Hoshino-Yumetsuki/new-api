@@ -35,13 +35,14 @@ func SyncBotProtectionLegacyFlags() {
 }
 
 func BotProtectionActive() bool {
-	SyncBotProtectionLegacyFlags()
-	return BotProtectionEnabled
+	return BotProtectionEnabled || TurnstileCheckEnabled || CapJsCheckEnabled
 }
 
 func BotProtectionUsesCapJs() bool {
-	SyncBotProtectionLegacyFlags()
-	return BotProtectionEnabled && BotProtectionProvider == BotProtectionProviderCapJs
+	if BotProtectionEnabled {
+		return BotProtectionProvider == BotProtectionProviderCapJs
+	}
+	return CapJsCheckEnabled
 }
 
 func BuiltinCapAPIEndpoint() string {

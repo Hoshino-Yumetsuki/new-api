@@ -56,13 +56,10 @@ export function ForgotPasswordForm({
 
   const {
     isTurnstileEnabled,
-    provider,
-    turnstileSiteKey,
-    capApiEndpoint,
-    turnstileToken,
-    setTurnstileToken,
-    markBotProtectionReady,
-    validateTurnstile,
+    turnstileReady,
+    turnstileWidgetKey,
+    turnstileProps,
+    consumeTurnstileToken,
   } = useTurnstile()
   const {
     secondsLeft,
@@ -76,7 +73,9 @@ export function ForgotPasswordForm({
   })
 
   async function onSubmit(data: z.infer<typeof forgotPasswordFormSchema>) {
-    if (!validateTurnstile()) return
+    if (isLoading || isActive) return
+    const turnstileToken = consumeTurnstileToken()
+    if (turnstileToken === null) return
 
     setIsLoading(true)
     try {
@@ -84,7 +83,9 @@ export function ForgotPasswordForm({
       if (res?.success) {
         form.reset()
         startCountdown()
-        toast.success(t('Reset email sent, please check your inbox'))
+        toast.success(
+          t('If this email is registered, we will send a password reset link.')
+        )
       } else {
         handleServerError(
           createServerError(res, t('Failed to send reset email'))
@@ -111,9 +112,9 @@ export function ForgotPasswordForm({
           name='email'
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Email</FormLabel>
+              <FormLabel>{t('Email')}</FormLabel>
               <FormControl>
-                <Input placeholder='name@example.com' {...field} />
+                <Input placeholder={t('name@example.com')} {...field} />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -122,12 +123,8 @@ export function ForgotPasswordForm({
 
         {isTurnstileEnabled && (
           <BotProtectionField
-            provider={provider}
-            turnstileSiteKey={turnstileSiteKey}
-            capApiEndpoint={capApiEndpoint}
-            onVerify={setTurnstileToken}
-            onExpire={() => setTurnstileToken('')}
-            onReady={markBotProtectionReady}
+            key={turnstileWidgetKey}
+            {...turnstileProps}
             className='py-1'
           />
         )}
@@ -135,7 +132,7 @@ export function ForgotPasswordForm({
         <Button
           type='submit'
           className='mt-2'
-          disabled={isLoading || isActive}
+          disabled={isLoading || isActive || !turnstileReady}
         >
           {isActive
             ? t('Resend ({{seconds}}s)', { seconds: secondsLeft })

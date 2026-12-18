@@ -11,6 +11,8 @@ import (
 )
 
 func capSiteKeyAllowed(siteKey string) bool {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
 	return siteKey == common.BuiltinCapSiteKey && common.BotProtectionUsesCapJs()
 }
 

@@ -17,63 +17,72 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import i18next from 'i18next'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { toast } from 'sonner'
 
 import { useStatus } from '@/hooks/use-status'
-import {
-  getBotProtectionFromStatus,
-  type BotProtectionProvider,
-} from '@/lib/bot-protection'
+import { getBotProtectionFromStatus } from '@/lib/bot-protection'
 
-export type { BotProtectionProvider }
+export type { BotProtectionProvider } from '@/lib/bot-protection'
 
-/**
- * Hook for managing Turnstile or Cap.js bot protection on auth forms.
- */
+/** Manage a single-use Turnstile or Cap.js challenge across auth requests. */
 export function useTurnstile() {
   const { status } = useStatus()
-  const [turnstileToken, setTurnstileToken] = useState('')
-  const [botProtectionReady, setBotProtectionReady] = useState(false)
+  const { enabled, provider, turnstileSiteKey, capApiEndpoint } =
+    getBotProtectionFromStatus({ ...status?.data, ...status })
+  const configured = provider === 'capjs' ? capApiEndpoint : turnstileSiteKey
+  const config = `${provider}:${configured}`
+  const [challenge, setChallenge] = useState({ config, key: 0, token: '' })
+  const [widgetReady, setWidgetReady] = useState(false)
+  const turnstileWidgetKey = challenge.key
+  const resetChallenge = () => {
+    setChallenge({ config, key: turnstileWidgetKey + 1, token: '' })
+    setWidgetReady(false)
+  }
+  if (challenge.config !== config) resetChallenge()
 
-  const markBotProtectionReady = useCallback(() => {
-    setBotProtectionReady(true)
-  }, [])
-
-  const bp = useMemo(() => getBotProtectionFromStatus(status), [status])
-  const {
-    enabled: isBotProtectionEnabled,
-    provider,
-    turnstileSiteKey,
-    capApiEndpoint,
-  } = bp
-
-  useEffect(() => {
-    setBotProtectionReady(false)
-    setTurnstileToken('')
-  }, [isBotProtectionEnabled, provider, capApiEndpoint, turnstileSiteKey])
-
-  const validateTurnstile = (): boolean => {
-    if (!isBotProtectionEnabled || turnstileToken) return true
-    toast.info(
-      i18next.t(
-        botProtectionReady
-          ? 'Please complete the human verification before continuing.'
-          : 'Please wait a moment, human check is initializing...'
+  // A removed widget can still deliver a late verification or expiry callback.
+  const onVerify = useCallback(
+    (token: string) => {
+      setChallenge((current) =>
+        current.key === turnstileWidgetKey ? { ...current, token } : current
       )
-    )
-    return false
+    },
+    [turnstileWidgetKey]
+  )
+  const onExpire = useCallback(() => onVerify(''), [onVerify])
+  const onReady = useCallback(() => setWidgetReady(true), [])
+  const turnstileReady = !enabled || Boolean(configured && challenge.token)
+
+  // Siteverify can consume the token even when the operation that follows fails.
+  const consumeTurnstileToken = (): string | null => {
+    if (!enabled) return ''
+    if (!turnstileReady) {
+      toast.info(
+        i18next.t(
+          widgetReady
+            ? 'Please complete the human verification before continuing.'
+            : 'Please wait a moment, human check is initializing...'
+        )
+      )
+      return null
+    }
+    resetChallenge()
+    return challenge.token
   }
 
   return {
-    isTurnstileEnabled: isBotProtectionEnabled,
-    isBotProtectionEnabled,
-    provider,
-    turnstileSiteKey,
-    capApiEndpoint,
-    turnstileToken,
-    setTurnstileToken,
-    markBotProtectionReady,
-    validateTurnstile,
+    isTurnstileEnabled: enabled,
+    turnstileReady,
+    turnstileWidgetKey,
+    turnstileProps: {
+      provider,
+      turnstileSiteKey,
+      capApiEndpoint,
+      onVerify,
+      onExpire,
+      onReady,
+    },
+    consumeTurnstileToken,
   }
 }

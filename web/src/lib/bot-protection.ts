@@ -37,30 +37,16 @@ export function getBotProtectionFromStatus(
   const providerRaw = status?.bot_protection_provider as string | undefined
   const capApiEndpoint = String(status?.capjs_api_endpoint || '').trim()
   const useCap =
-    providerRaw === 'capjs' ||
-    (!providerRaw && !!status?.capjs_check && capApiEndpoint.length > 0)
-  const useTurnstile =
-    providerRaw === 'turnstile' ||
-    (!providerRaw &&
-      !status?.capjs_check &&
-      !!(status?.turnstile_check && status?.turnstile_site_key))
-  const isCapJsEnabled = Boolean(
-    botEnabled && useCap && capApiEndpoint.length > 0
-  )
-  const isTurnstileEnabled = Boolean(
-    botEnabled && useTurnstile && status?.turnstile_site_key
-  )
-  const enabled = isCapJsEnabled || isTurnstileEnabled
+    providerRaw === 'capjs' || (!providerRaw && !!status?.capjs_check)
+  // Missing configuration must not turn a required challenge into an optional one.
   let provider: BotProtectionProvider = null
-  if (isCapJsEnabled) {
-    provider = 'capjs'
-  } else if (isTurnstileEnabled) {
-    provider = 'turnstile'
+  if (botEnabled) {
+    provider = useCap ? 'capjs' : 'turnstile'
   }
   return {
-    enabled,
+    enabled: botEnabled,
     provider,
-    turnstileSiteKey: String(status?.turnstile_site_key || ''),
+    turnstileSiteKey: String(status?.turnstile_site_key || '').trim(),
     capApiEndpoint,
   }
 }

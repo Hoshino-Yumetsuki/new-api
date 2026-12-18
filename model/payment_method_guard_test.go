@@ -236,6 +236,30 @@ func TestRechargeEpayCreditsQuotaExactlyOnce(t *testing.T) {
 	assert.Equal(t, 50_000, creditedInviter.AffHistoryQuota)
 }
 
+func TestInvitationTransferRefreshesBalanceAndRearmsReminder(t *testing.T) {
+	truncateTables(t)
+	useUserCacheMiniRedis(t)
+	oldUnit, oldThreshold := common.QuotaPerUnit, common.QuotaRemindThreshold
+	common.QuotaPerUnit, common.QuotaRemindThreshold = 5, 10
+	t.Cleanup(func() { common.QuotaPerUnit, common.QuotaRemindThreshold = oldUnit, oldThreshold })
+
+	user := insertUserForPaymentGuardTest(t, 502, 5)
+	require.NoError(t, DB.Model(user).Update("aff_quota", 5).Error)
+	require.NoError(t, populateUserCache(*user))
+	due, err := ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	require.True(t, due)
+
+	require.NoError(t, user.TransferAffQuotaToQuota(5))
+	balance, err := GetSettledUserQuota(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 10, balance)
+	assert.Equal(t, balance, getUserQuotaForPaymentGuardTest(t, user.Id))
+	due, err = ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	assert.True(t, due, "a subsequent drop should trigger another reminder")
+}
+
 func TestRechargeEpayKeepsRedisAndDatabaseCreditInSync(t *testing.T) {
 	truncateTables(t)
 	useUserCacheMiniRedis(t)

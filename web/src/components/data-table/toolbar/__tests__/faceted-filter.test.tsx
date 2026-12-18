@@ -16,25 +16,33 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { getCoreRowModel, useReactTable } from '@tanstack/react-table'
+import type { ColumnFiltersState } from '@tanstack/react-table'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
+import { useState } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { expect, it } from 'vitest'
+
+import { useDataTable } from '@/components/data-table'
 
 import { DataTableFacetedFilter } from '../faceted-filter'
 
 function GroupFilter() {
-  const table = useReactTable({
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([])
+  const { table } = useDataTable({
     data: [{ group: 'image' }],
     columns: [{ accessorKey: 'group' }],
-    getCoreRowModel: getCoreRowModel(),
+    manualPagination: true,
+    manualFiltering: true,
+    columnFilters,
+    onColumnFiltersChange: setColumnFilters,
   })
   return (
     <DataTableFacetedFilter
       column={table.getColumn('group')}
       title='分组'
+      translateOptionLabels={false}
       options={[{ label: 'image', value: 'image' }]}
     />
   )

@@ -6,140 +6,101 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/cap"
 	"github.com/gin-gonic/gin"
 )
 
-type botProtectionVerifyResponse struct {
-	Success bool `json:"success"`
-}
-
-func botProtectionEnabled() bool {
-	return common.BotProtectionActive()
-}
-
-func verifyCapJsToken(token string) (bool, string) {
-	if common.BotProtectionUsesCapJs() {
-		parts := strings.Split(token, ":")
-		if len(parts) != 3 {
-			return false, "Cap.js verification failed, please refresh and try again!"
-		}
-		if parts[0] != common.BuiltinCapSiteKey {
-			return verifyCapJsTokenRemote(token)
-		}
-		ok, err := cap.ConsumeRedeemToken(token)
-		if err != nil {
-			return false, err.Error()
-		}
-		if !ok {
-			return false, "Cap.js verification failed, please refresh and try again!"
-		}
-		return true, ""
-	}
-	return verifyCapJsTokenRemote(token)
-}
-
-func verifyCapJsTokenRemote(token string) (bool, string) {
-	endpoint := strings.TrimSpace(common.CapJsApiEndpoint)
-	if endpoint == "" {
-		return false, "Cap.js endpoint is not configured"
-	}
-	endpoint = strings.TrimSuffix(endpoint, "/")
-	verifyURL := endpoint + "/siteverify"
-
-	payload := map[string]string{
-		"secret":   common.CapJsSecretKey,
-		"response": token,
-	}
-	body, err := common.Marshal(payload)
-	if err != nil {
-		return false, err.Error()
-	}
-
-	req, err := http.NewRequest(http.MethodPost, verifyURL, bytes.NewReader(body))
-	if err != nil {
-		return false, err.Error()
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	rawRes, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return false, err.Error()
-	}
-	defer rawRes.Body.Close()
-
-	respBody, err := io.ReadAll(rawRes.Body)
-	if err != nil {
-		return false, err.Error()
-	}
-
-	var res botProtectionVerifyResponse
-	if err := common.Unmarshal(respBody, &res); err != nil {
-		return false, err.Error()
-	}
-	if !res.Success {
-		return false, "Cap.js verification failed, please refresh and try again!"
-	}
-	return true, ""
-}
-
-func verifyTurnstileToken(token, clientIP string) (bool, string) {
-	rawRes, err := http.PostForm("https://challenges.cloudflare.com/turnstile/v0/siteverify", url.Values{
-		"secret":   {common.TurnstileSecretKey},
-		"response": {token},
-		"remoteip": {clientIP},
-	})
-	if err != nil {
-		return false, err.Error()
-	}
-	defer rawRes.Body.Close()
-
-	respBody, err := io.ReadAll(rawRes.Body)
-	if err != nil {
-		return false, err.Error()
-	}
-
-	var res botProtectionVerifyResponse
-	if err := common.Unmarshal(respBody, &res); err != nil {
-		return false, err.Error()
-	}
-	if !res.Success {
-		return false, "Turnstile verification failed, please refresh and try again!"
-	}
-	return true, ""
+var botProtectionClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 }
 
 func TurnstileCheck() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !botProtectionEnabled() {
+		common.OptionMapRWMutex.RLock()
+		enabled, useCap := common.BotProtectionActive(), common.BotProtectionUsesCapJs()
+		secret, endpoint := common.TurnstileSecretKey, "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+		if useCap {
+			secret, endpoint = common.CapJsSecretKey, strings.TrimSpace(common.CapJsApiEndpoint)
+		}
+		common.OptionMapRWMutex.RUnlock()
+		if !enabled {
 			c.Next()
 			return
 		}
-
-		token := c.Query("turnstile")
+		token := strings.TrimSpace(c.Query("turnstile"))
 		if token == "" {
 			common.ApiErrorT(c, "Human verification token is empty")
 			c.Abort()
 			return
 		}
-
-		var ok bool
-		var message string
-		if common.BotProtectionUsesCapJs() {
-			ok, message = verifyCapJsToken(token)
-		} else {
-			ok, message = verifyTurnstileToken(token, c.ClientIP())
-		}
-		if !ok {
-			if message != "" {
-				common.SysLog(message)
+		if !verifyBotProtection(c, useCap, endpoint, secret, token) {
+			if useCap {
+				common.ApiErrorT(c, "Cap.js verification failed, please refresh and try again!")
+			} else {
+				common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
 			}
-			common.ApiErrorT(c, message)
 			c.Abort()
 			return
 		}
 		c.Next()
 	}
+}
+
+func verifyBotProtection(c *gin.Context, useCap bool, endpoint, secret, token string) bool {
+	if len(token) > 2048 {
+		return false
+	}
+	if useCap {
+		parts := strings.Split(token, ":")
+		if len(parts) != 3 {
+			return false
+		}
+		if parts[0] == common.BuiltinCapSiteKey {
+			ok, err := cap.ConsumeRedeemToken(token)
+			return err == nil && ok
+		}
+	}
+	if endpoint == "" || strings.TrimSpace(secret) == "" {
+		return false
+	}
+	var body io.Reader
+	var contentType string
+	if useCap {
+		endpoint = strings.TrimSuffix(endpoint, "/") + "/siteverify"
+		payload, err := common.Marshal(map[string]string{"secret": secret, "response": token})
+		if err != nil {
+			return false
+		}
+		body = bytes.NewReader(payload)
+		contentType = "application/json"
+	} else {
+		form := url.Values{"secret": {secret}, "response": {token}, "remoteip": {c.ClientIP()}}
+		body = strings.NewReader(form.Encode())
+		contentType = "application/x-www-form-urlencoded"
+	}
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, endpoint, body)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := botProtectionClient.Do(req)
+	if err != nil {
+		common.SysError(common.LogText("Human verification request failed"))
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		common.SysError(common.LogText("Human verification returned HTTP %d", resp.StatusCode))
+		return false
+	}
+	var result struct {
+		Success bool `json:"success"`
+	}
+	return common.DecodeJsonBody(io.LimitReader(resp.Body, 64<<10), &result) == nil && result.Success
 }

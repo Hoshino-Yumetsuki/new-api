@@ -16,8 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useTranslation } from 'react-i18next'
+
 import { CapWidget } from '@/components/cap-widget'
 import { Turnstile } from '@/components/turnstile'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import type { BotProtectionProvider } from '@/lib/bot-protection'
 import { cn } from '@/lib/utils'
 
@@ -40,7 +43,17 @@ export function BotProtectionField({
   onReady,
   className,
 }: BotProtectionFieldProps) {
+  const { t } = useTranslation()
   if (!provider) return null
+  if (provider === 'capjs' && !capApiEndpoint) {
+    return (
+      <Alert variant='destructive'>
+        <AlertDescription>
+          {t('Cap.js endpoint is not configured')}
+        </AlertDescription>
+      </Alert>
+    )
+  }
 
   return (
     <div className={cn('flex w-full justify-center', className)}>

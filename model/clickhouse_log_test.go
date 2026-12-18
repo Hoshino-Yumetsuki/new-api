@@ -163,19 +163,16 @@ func TestLogAndTaskTextSearchDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, int64(1), total)
 			assert.Len(t, logs, 1)
 
-			owner := 1
-			stat, err := SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", &owner)
+			stat, err := SumUserUsedQuota(1, 0, 0, "", "KEY", 0, "")
 			require.NoError(t, err)
 			assert.Equal(t, Stat{Quota: 11, Rpm: 1, Tpm: 8}, stat)
-			owner = 2
-			stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", &owner)
+			stat, err = SumUserUsedQuota(2, 0, 0, "", "KEY", 0, "")
 			require.NoError(t, err)
 			assert.Equal(t, Stat{Quota: 23, Rpm: 1, Tpm: 30}, stat)
-			owner = 0
-			stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", &owner)
-			require.NoError(t, err)
+			stat, err = SumUserUsedQuota(0, 0, 0, "", "", 0, "")
+			require.Error(t, err)
 			assert.Equal(t, Stat{}, stat)
-			stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "", nil)
+			stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "ali", "", 0, "")
 			require.NoError(t, err)
 			assert.Equal(t, Stat{Quota: 34, Rpm: 2, Tpm: 38}, stat)
 			require.NoError(t, db.Create(&[]AuditLog{

@@ -64,13 +64,23 @@ func TestTurnstileCheckCapJsFailsClosedAndConsumesToken(t *testing.T) {
 }
 
 func TestVerifyCapJsTokenRemoteRequiresServerSuccess(t *testing.T) {
+	previousEnabled, previousProvider := common.BotProtectionEnabled, common.BotProtectionProvider
 	previousEndpoint, previousSecret := common.CapJsApiEndpoint, common.CapJsSecretKey
-	t.Cleanup(func() { common.CapJsApiEndpoint, common.CapJsSecretKey = previousEndpoint, previousSecret })
+	t.Cleanup(func() {
+		common.BotProtectionEnabled, common.BotProtectionProvider = previousEnabled, previousProvider
+		common.CapJsApiEndpoint, common.CapJsSecretKey = previousEndpoint, previousSecret
+	})
+	common.BotProtectionEnabled, common.BotProtectionProvider = true, common.BotProtectionProviderCapJs
 	common.CapJsSecretKey = "middleware-remote-secret"
+	router := gin.New()
+	router.GET("/protected", TurnstileCheck(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	for _, tc := range []struct {
 		name, response string
+		status         int
 		allowed        bool
 	}{
+		{name: "failed request", status: http.StatusBadGateway, response: `{"success":true}`},
+		{name: "trailing data", response: `{"success":true}invalid`},
 		{name: "rejected", response: `{"success":false}`},
 		{name: "missing verdict", response: `{}`},
 		{name: "malformed verdict", response: `not-json`},
@@ -84,12 +94,17 @@ func TestVerifyCapJsTokenRemoteRequiresServerSuccess(t *testing.T) {
 				require.NoError(t, common.DecodeJson(r.Body, &payload))
 				assert.Equal(t, common.CapJsSecretKey, payload["secret"])
 				assert.Equal(t, "remote:challenge:proof", payload["response"])
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
 				_, _ = w.Write([]byte(tc.response))
 			}))
 			defer server.Close()
 			common.CapJsApiEndpoint = server.URL
-			ok, _ := verifyCapJsTokenRemote("remote:challenge:proof")
-			assert.Equal(t, tc.allowed, ok)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/protected?turnstile=remote:challenge:proof", nil))
+			assert.Equal(t, tc.allowed, response.Code == http.StatusNoContent)
+			assert.NotContains(t, response.Body.String(), common.CapJsSecretKey)
 		})
 	}
 }
