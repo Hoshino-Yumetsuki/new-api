@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,27 @@ func TestProcessHeaderOverride_RuntimeOverrideIsFinalHeaderMap(t *testing.T) {
 	require.Equal(t, "runtime-only", headers["x-runtime"])
 	_, exists := headers["x-legacy"]
 	require.False(t, exists)
+}
+
+func TestStreamingTextUpstreamEncoding(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request.Header.Set("Accept", "*/*")
+	c.Request.Header.Set("Accept-Encoding", "gzip")
+	for _, mode := range []int{constant.RelayModeChatCompletions, constant.RelayModeResponses} {
+		info := &relaycommon.RelayInfo{RelayMode: mode, ChannelMeta: &relaycommon.ChannelMeta{}}
+		h := make(http.Header)
+		SetupApiRequestHeader(info, c, &h)
+		assert.Empty(t, h.Get("Accept-Encoding"))
+		info.IsStream = true
+		SetupApiRequestHeader(info, c, &h)
+		assert.Equal(t, "identity", h.Get("Accept-Encoding"))
+		assert.Equal(t, "*/*", h.Get("Accept"))
+		info.HeadersOverride = map[string]any{"Accept-Encoding": "gzip"}
+		req := &http.Request{Header: h}
+		require.NoError(t, ApplyHeaderOverride(info, c, req))
+		assert.Equal(t, "gzip", req.Header.Get("Accept-Encoding"))
+	}
 }
 
 func TestProcessHeaderOverride_PassthroughSkipsAcceptEncoding(t *testing.T) {

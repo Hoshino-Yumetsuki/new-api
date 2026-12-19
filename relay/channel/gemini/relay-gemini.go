@@ -294,6 +294,12 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 }
 
 func handleStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCompletionsStreamResponse) error {
+	// This is already a typed Chat chunk. Avoid decoding it again for
+	// ForceFormat; only the thinking rewrite still needs the formatter.
+	if info.RelayFormat == types.RelayFormatOpenAI && !info.ChannelSetting.ThinkingToContent {
+		info.SendResponseCount++
+		return helper.ObjectData(c, resp)
+	}
 	streamData, err := common.Marshal(resp)
 	if err != nil {
 		return fmt.Errorf("failed to marshal stream response: %w", err)
@@ -472,32 +478,23 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 			// Carry upstream usage when the current Gemini frame provided it.
 			emptyResponse.Usage = response.Usage
 			if response.IsToolCall() {
-				if len(emptyResponse.Choices) > 0 && len(response.Choices) > 0 {
-					toolCalls := response.Choices[0].Delta.ToolCalls
-					copiedToolCalls := make([]dto.ToolCallResponse, len(toolCalls))
-					for idx := range toolCalls {
-						copiedToolCalls[idx] = toolCalls[idx]
-						copiedToolCalls[idx].Function.Arguments = ""
-					}
-					emptyResponse.Choices[0].Delta.ToolCalls = copiedToolCalls
+				toolCalls := slices.Clone(response.Choices[0].Delta.ToolCalls)
+				for idx := range toolCalls {
+					toolCalls[idx].Function.Arguments = ""
 				}
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
-				response.ClearToolCalls()
-			} else {
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
+				emptyResponse.Choices[0].Delta.ToolCalls = toolCalls
 			}
+			if err := handleStream(c, info, emptyResponse); err != nil {
+				logger.LogError(c, err.Error())
+				return false
+			}
+			response.ClearToolCalls()
 		}
 
 		if hasDelta && !finishEmitted {
-			err := handleStream(c, info, response)
-			if err != nil {
+			if err := handleStream(c, info, response); err != nil {
 				logger.LogError(c, err.Error())
+				return false
 			}
 		}
 		if hasUpstreamFinish && !finishEmitted {

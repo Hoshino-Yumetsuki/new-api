@@ -60,6 +60,11 @@ func SetupApiRequestHeader(info *common.RelayInfo, c *gin.Context, req *http.Hea
 		if info.IsStream && c.Request.Header.Get("Accept") == "" {
 			req.Set("Accept", "text/event-stream")
 		}
+		// Avoid upstream compressors batching small SSE deltas. Explicit
+		// channel header overrides are applied after these defaults.
+		if info.IsStream && (info.RelayMode == constant.RelayModeChatCompletions || info.RelayMode == constant.RelayModeResponses) && req.Get("Accept-Encoding") == "" {
+			req.Set("Accept-Encoding", "identity")
+		}
 	}
 }
 

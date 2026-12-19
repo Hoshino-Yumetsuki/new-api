@@ -224,24 +224,22 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 
+	sendChatResponse := func(chunk *dto.ChatCompletionsStreamResponse) bool {
+		if chunk == nil || (len(chunk.Choices) == 0 && chunk.Usage == nil) {
+			return true
+		}
+		if err := helper.ObjectData(c, chunk); err != nil {
+			return writeFailed(err)
+		}
+		return true
+	}
+
 	sendStreamResult := func(result relayconvert.ResponseResult) bool {
 		switch value := result.Value.(type) {
 		case dto.ChatCompletionsStreamResponse:
-			if len(value.Choices) == 0 && value.Usage == nil {
-				return true
-			}
-			if err := helper.ObjectData(c, &value); err != nil {
-				return writeFailed(err)
-			}
-			return true
+			return sendChatResponse(&value)
 		case *dto.ChatCompletionsStreamResponse:
-			if value == nil || (len(value.Choices) == 0 && value.Usage == nil) {
-				return true
-			}
-			if err := helper.ObjectData(c, value); err != nil {
-				return writeFailed(err)
-			}
-			return true
+			return sendChatResponse(value)
 		case dto.ClaudeResponse:
 			if err := helper.ClaudeData(c, value); err != nil {
 				return writeFailed(err)

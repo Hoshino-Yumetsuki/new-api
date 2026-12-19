@@ -208,7 +208,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Set("event_stream_headers_set", true)
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Cache-Control", "no-cache, no-transform")
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
@@ -261,6 +261,10 @@ func writeStreamEvent(c *gin.Context, eventType, data string) error {
 }
 
 func StringData(c *gin.Context, str string) error {
+	return writeSSEData(c, common.StringToByteSlice(str))
+}
+
+func writeSSEData(c *gin.Context, data []byte) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
 	}
@@ -269,11 +273,20 @@ func StringData(c *gin.Context, str string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	restored := service.RestoreResponseModel(c, common.StringToByteSlice(str))
-	if !bytes.Equal(restored, common.StringToByteSlice(str)) {
-		str = string(restored)
+	data = service.RestoreResponseModel(c, data)
+	// Send the delimiter with the payload so each delta crosses the writer
+	// chain and sets its write deadline only once. Never wait for another delta.
+	common.CustomEvent{}.WriteContentType(c.Writer)
+	if bytes.IndexByte(data, '\r') >= 0 {
+		data = bytes.ReplaceAll(data, []byte("\r"), []byte(`\r`))
 	}
-	c.Render(-1, common.CustomEvent{Data: "data: " + str})
+	frame := make([]byte, 0, len("data: ")+len(data)+len("\n\n"))
+	frame = append(frame, "data: "...)
+	frame = append(frame, data...)
+	frame = append(frame, '\n', '\n')
+	if _, err := c.Writer.Write(frame); err != nil {
+		return err
+	}
 	return FlushWriter(c)
 }
 
@@ -300,7 +313,7 @@ func ObjectData(c *gin.Context, object any) error {
 	if err != nil {
 		return fmt.Errorf("error marshalling object: %w", err)
 	}
-	return StringData(c, string(jsonData))
+	return writeSSEData(c, jsonData)
 }
 
 func Done(c *gin.Context) {

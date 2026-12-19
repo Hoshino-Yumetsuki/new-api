@@ -180,10 +180,13 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
 		s.started = true
-		for _, choice := range response.Choices {
-			delta := choice.Delta
-			if delta.GetContentString() != "" || delta.GetReasoningContent() != "" || len(delta.ToolCalls) > 0 {
-				s.hasOutput = true
+		if !s.hasOutput {
+			for _, choice := range response.Choices {
+				delta := choice.Delta
+				if delta.GetContentString() != "" || delta.GetReasoningContent() != "" || len(delta.ToolCalls) > 0 {
+					s.hasOutput = true
+					break
+				}
 			}
 		}
 	} else if info.RelayFormat == types.RelayFormatGemini {
@@ -399,6 +402,8 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		err = stream.HandleData(c, info, data)
 		if err != nil {
 			sr.Stop(err)
+		} else if info.RelayFormat == types.RelayFormatOpenAI && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+			sr.Done()
 		}
 	})
 	info.StreamStatus.RequireTerminal()
