@@ -57,7 +57,8 @@ func geminiCapabilitiesFor(model string) geminiCapabilities {
 		return geminiCapabilities{kind: geminiThinkingBudget, supportsDisable: true, minBudget: 512, maxBudget: 24576}
 	case strings.HasPrefix(model, "gemini-2.5-"):
 		return geminiCapabilities{kind: geminiThinkingBudget, supportsDisable: true, maxBudget: 24576}
-	case strings.HasPrefix(model, "gemini-3"), strings.HasPrefix(model, "gemini-4-"), strings.HasPrefix(model, "gemini-robotics-er-2"):
+	case strings.HasPrefix(model, "gemini-3"), strings.HasPrefix(model, "gemini-4-"),
+		strings.HasPrefix(model, "gemini-robotics-er-2"), strings.HasPrefix(model, "gemini-helium"):
 		return geminiCapabilities{kind: geminiThinkingLevel}
 	default:
 		return geminiCapabilities{}
@@ -536,6 +537,10 @@ func geminiLevelForEffort(model string, effort Effort) (string, error) {
 				return string(EffortXHigh), nil
 			}
 			return string(EffortHigh), nil
+		}
+	case strings.HasPrefix(model, "gemini-helium"):
+		if effort == EffortXHigh || effort == EffortMax {
+			return string(EffortXHigh), nil
 		}
 	case strings.HasPrefix(model, "gemini-3.1-pro"), strings.HasPrefix(model, "gemini-3.8-flash"), model == "gemini-pro-latest":
 		if effort == EffortMinimal {
