@@ -295,6 +295,7 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			if format == types.RelayFormatClaude {
 				require.Contains(t, recorder.Body.String(), "event: error\n")
 			} else {
+				require.Contains(t, recorder.Body.String(), `"status_code":400`)
 				require.Contains(t, recorder.Body.String(), "data: [DONE]")
 			}
 		})

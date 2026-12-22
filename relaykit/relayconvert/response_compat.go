@@ -9,6 +9,7 @@ import (
 	geminichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/gemini_chat"
 	oaichat "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_chat"
 	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
+	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 )
 
 type ClaudeResponseInfo = claudemessages.ClaudeResponseInfo
@@ -99,6 +100,10 @@ func (b *ClaudeHostedStreamBridge) Convert(response *dto.ClaudeResponse, state *
 
 func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextResponse {
 	return claudemessages.ResponseClaude2OpenAI(claudeResponse)
+}
+
+func ClaudeUsageFromOpenAI(usage *dto.Usage) *dto.ClaudeUsage {
+	return sharedclaude.UsageFromOpenAI(usage)
 }
 
 func UsageFromClaudeAPIUsage(usage *dto.ClaudeUsage) *dto.Usage {

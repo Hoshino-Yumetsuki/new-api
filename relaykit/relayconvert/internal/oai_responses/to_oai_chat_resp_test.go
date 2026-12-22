@@ -401,6 +401,38 @@ func TestResponsesStreamEventToChatChunksDoesNotResendToolOnTerminalOutput(t *te
 	assert.Equal(t, "tool_calls", finishReason)
 }
 
+func TestResponsesStreamToolUsesFinalCallIdentity(t *testing.T) {
+	for _, callID := range []string{"call_real", ""} {
+		t.Run("call_id="+callID, func(t *testing.T) {
+			state := newTestResponsesStreamState()
+			item := dto.ResponsesOutput{Type: responsesOutputTypeFunctionCall, ID: "fc_1", Name: "lookup"}
+			arguments := `{"q":"x"}`
+			assert.Empty(t, mustStreamChunks(t, state, &dto.ResponsesStreamResponse{Type: responsesEventOutputItemAdded, OutputIndex: intPointer(0), Item: &item}))
+			assert.Empty(t, mustStreamChunks(t, state, &dto.ResponsesStreamResponse{Type: responsesEventFunctionArgsDelta, ItemID: item.ID, Delta: `{"q":`}))
+			assert.Empty(t, mustStreamChunks(t, state, &dto.ResponsesStreamResponse{Type: responsesEventFunctionArgsDone, ItemID: item.ID, Arguments: &arguments}))
+			finalItem := item
+			finalItem.Arguments = []byte(arguments)
+			assert.Empty(t, mustStreamChunks(t, state, &dto.ResponsesStreamResponse{Type: responsesEventOutputItemDone, OutputIndex: intPointer(0), Item: &finalItem}))
+			finalItem.CallId = callID
+			chunks := mustStreamChunks(t, state, &dto.ResponsesStreamResponse{
+				Type: responsesEventCompleted, Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{finalItem}},
+			})
+			require.Len(t, chunks, 3)
+			require.Len(t, chunks[1].Choices[0].Delta.ToolCalls, 1)
+			tool := chunks[1].Choices[0].Delta.ToolCalls[0]
+			wantID := callID
+			if wantID == "" {
+				wantID = item.ID
+			}
+			assert.Equal(t, wantID, tool.ID)
+			assert.Equal(t, "lookup", tool.Function.Name)
+			assert.Equal(t, arguments, tool.Function.Arguments)
+			require.NotNil(t, chunks[2].Choices[0].FinishReason)
+			assert.Equal(t, "tool_calls", *chunks[2].Choices[0].FinishReason)
+		})
+	}
+}
+
 func TestFinalizeResponsesToChatStreamFlushesPendingDeltaOnlyArguments(t *testing.T) {
 	state := newTestResponsesStreamState()
 	outputIndex := 2
@@ -457,6 +489,47 @@ func TestResponsesBufferedAccumulatorSupplementsEmptyTerminalOutput(t *testing.T
 	toolCalls := chat.Choices[0].Message.ParseToolCalls()
 	require.Len(t, toolCalls, 1)
 	assert.Equal(t, `{"q":"x"}`, toolCalls[0].Function.Arguments)
+}
+
+func TestResponsesBufferedAccumulatorMergesPartialTerminalOutput(t *testing.T) {
+	acc := NewResponsesBufferedAccumulator()
+	events := []dto.ResponsesStreamResponse{
+		{Type: responsesEventOutputTextDelta, OutputIndex: intPointer(0), ItemID: "msg_1", Delta: "First answer."},
+		{Type: responsesEventFunctionArgsDelta, OutputIndex: intPointer(1), ItemID: "fc_1", Delta: `{"q":"x"}`},
+		{Type: responsesEventOutputItemDone, OutputIndex: intPointer(1), Item: &dto.ResponsesOutput{Type: responsesOutputTypeFunctionCall, ID: "fc_1", CallId: "call_1", Name: "lookup"}},
+		{Type: responsesEventRefusalDelta, OutputIndex: intPointer(3), ItemID: "msg_2", Delta: "Cannot answer."},
+	}
+	for i := range events {
+		acc.ProcessEvent(&events[i])
+	}
+	response := &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{
+		{Type: "web_search_call", ID: "ws_1"},
+		{Type: responsesOutputTypeMessage, ID: "msg_2", Role: "assistant", Content: []dto.ResponsesOutputContent{{Type: "refusal"}}},
+	}}
+	acc.SupplementResponseOutput(response)
+	require.Len(t, response.Output, 4)
+	assert.Equal(t, "ws_1", response.Output[0].ID)
+	assert.Equal(t, "msg_1", response.Output[1].ID)
+	assert.Equal(t, "fc_1", response.Output[2].ID)
+	assert.Equal(t, "msg_2", response.Output[3].ID)
+	assert.Equal(t, "Cannot answer.", response.Output[3].Content[0].Refusal)
+	chat, _, err := ResponsesResponseToChatCompletionsResponse(response, "chatcmpl_1")
+	require.NoError(t, err)
+	calls := chat.Choices[0].Message.ParseToolCalls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "call_1", calls[0].ID)
+	assert.JSONEq(t, `{"q":"x"}`, calls[0].Function.Arguments)
+}
+
+func TestResponsesBufferedAccumulatorMatchesAnonymousTextSnapshot(t *testing.T) {
+	acc := NewResponsesBufferedAccumulator()
+	acc.ProcessEvent(&dto.ResponsesStreamResponse{Type: responsesEventOutputTextDelta, Delta: "one answer"})
+	response := &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{
+		{Type: responsesOutputTypeMessage, Role: "assistant", Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "one answer"}}},
+	}}
+	acc.SupplementResponseOutput(response)
+	require.Len(t, response.Output, 1)
+	assert.Equal(t, "one answer", ExtractOutputTextFromResponses(response))
 }
 
 func TestResponsesBufferedAccumulatorDoesNotDuplicatePendingArgsWithOutputIndexAndItemID(t *testing.T) {
@@ -555,6 +628,73 @@ func TestResponsesStreamTerminalOutputPreservesInterleavedReasoningAndTextItems(
 		"thinking:**Clarifying environment task requirements**",
 		"text:What would you like me to build?",
 	}, deltas)
+}
+
+func TestResponsesCompletionSnapshotsPreserveStreamedAndBufferedParts(t *testing.T) {
+	prefix := "First "
+	text := "First answer. "
+	last := "Second answer."
+	toolArgs := `{"q":"x"}`
+	response := &dto.OpenAIResponsesResponse{
+		Output: []dto.ResponsesOutput{
+			{Type: responsesOutputTypeReasoning, ID: "rs"},
+			{Type: responsesOutputTypeMessage, ID: "msg", Role: "assistant", Content: []dto.ResponsesOutputContent{
+				{Type: "output_text"}, {Type: "output_text"}, {Type: "output_text", Text: last},
+			}},
+			{Type: responsesOutputTypeFunctionCall, ID: "fc", CallId: "call", Name: "lookup"},
+		},
+	}
+	events := []dto.ResponsesStreamResponse{
+		{Type: responsesEventReasoningSummaryDelta, OutputIndex: intPointer(0), SummaryIndex: intPointer(0), Delta: "Plan"},
+		{Type: responsesEventReasoningSummaryDone, OutputIndex: intPointer(0), SummaryIndex: intPointer(0), Part: &dto.ResponsesReasoningSummaryPart{Text: "Plan first"}},
+		{Type: responsesEventReasoningSummaryPartDone, OutputIndex: intPointer(0), SummaryIndex: intPointer(1), Part: &dto.ResponsesReasoningSummaryPart{Text: "Then answer"}},
+		{Type: responsesEventOutputTextDelta, OutputIndex: intPointer(1), ContentIndex: intPointer(0), Delta: prefix},
+		{Type: responsesEventOutputTextDone, OutputIndex: intPointer(1), ContentIndex: intPointer(0), Text: &text},
+		{Type: responsesEventOutputItemDone, OutputIndex: intPointer(1), Item: &dto.ResponsesOutput{
+			Type: responsesOutputTypeMessage, ID: "msg", Content: []dto.ResponsesOutputContent{
+				{Type: "output_text", Text: text}, {Type: "output_text", Text: "From item. "},
+			},
+		}},
+		{Type: responsesEventFunctionArgsDone, OutputIndex: intPointer(2), ItemID: "fc", Arguments: &toolArgs},
+		{Type: responsesEventCompleted, Response: response},
+	}
+
+	state := newTestResponsesStreamState()
+	buffered := NewResponsesBufferedAccumulator()
+	var gotText, gotReasoning strings.Builder
+	var tools []dto.ToolCallResponse
+	for i := range events {
+		event := &events[i]
+		buffered.ProcessEvent(event)
+		chunks := mustStreamChunks(t, state, event)
+		for _, chunk := range chunks {
+			for _, choice := range chunk.Choices {
+				gotText.WriteString(choice.Delta.GetContentString())
+				gotReasoning.WriteString(choice.Delta.GetReasoningContent())
+				tools = append(tools, choice.Delta.ToolCalls...)
+			}
+		}
+		if event.Type == responsesEventOutputTextDelta {
+			assert.Equal(t, prefix, gotText.String()) // Still streams before done.
+		}
+	}
+	assert.Equal(t, text+"From item. "+last, gotText.String())
+	assert.Equal(t, "Plan first\n\nThen answer", gotReasoning.String())
+	require.Len(t, tools, 1)
+	assert.Equal(t, "call", tools[0].ID)
+	assert.Equal(t, "lookup", tools[0].Function.Name)
+	assert.Equal(t, toolArgs, tools[0].Function.Arguments)
+	assert.Empty(t, mustStreamChunks(t, state, &events[len(events)-1]))
+
+	buffered.SupplementResponseOutput(response)
+	chat, _, err := ResponsesResponseToChatCompletionsResponse(response, "chatcmpl_1")
+	require.NoError(t, err)
+	message := chat.Choices[0].Message
+	assert.Equal(t, gotText.String(), message.StringContent())
+	assert.Equal(t, gotReasoning.String(), message.GetReasoningContent())
+	calls := message.ParseToolCalls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, toolArgs, calls[0].Function.Arguments)
 }
 
 func bufferedOutputItemAdded(outputIndex int, itemID string, itemType string) dto.ResponsesStreamResponse {

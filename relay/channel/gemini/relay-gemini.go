@@ -293,24 +293,6 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 	return relayconvert.StreamResponseGeminiChat2OpenAI(geminiResponse)
 }
 
-func handleStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCompletionsStreamResponse) error {
-	// This is already a typed Chat chunk. Avoid decoding it again for
-	// ForceFormat; only the thinking rewrite still needs the formatter.
-	if info.RelayFormat == types.RelayFormatOpenAI && !info.ChannelSetting.ThinkingToContent {
-		info.SendResponseCount++
-		return helper.ObjectData(c, resp)
-	}
-	streamData, err := common.Marshal(resp)
-	if err != nil {
-		return fmt.Errorf("failed to marshal stream response: %w", err)
-	}
-	err = openai.HandleStreamFormat(c, info, string(streamData), info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
-	if err != nil {
-		return fmt.Errorf("failed to handle stream format: %w", err)
-	}
-	return nil
-}
-
 func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
 	var usage = &dto.Usage{}
 	var inlineOutput geminiInlineOutput
@@ -484,7 +466,7 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 				}
 				emptyResponse.Choices[0].Delta.ToolCalls = toolCalls
 			}
-			if err := handleStream(c, info, emptyResponse); err != nil {
+			if err := openai.HandleStreamFormat(c, info, emptyResponse, ""); err != nil {
 				logger.LogError(c, err.Error())
 				return false
 			}
@@ -492,14 +474,16 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		}
 
 		if hasDelta && !finishEmitted {
-			if err := handleStream(c, info, response); err != nil {
+			if err := openai.HandleStreamFormat(c, info, response, ""); err != nil {
 				logger.LogError(c, err.Error())
 				return false
 			}
 		}
 		if hasUpstreamFinish && !finishEmitted {
 			if info.RelayFormat != types.RelayFormatClaude {
-				_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
+				if err := openai.HandleStreamFormat(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason), ""); err != nil {
+					return false
+				}
 				finishEmitted = true
 			}
 		}
@@ -511,7 +495,9 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	}
 
 	if info.RelayFormat != types.RelayFormatClaude && info.SendResponseCount > 0 && !finishEmitted && !isGeminiDownstreamStop(c, info) {
-		_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
+		if err := openai.HandleStreamFormat(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason), ""); err != nil && !isGeminiDownstreamStop(c, info) {
+			return nil, types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+		}
 	}
 
 	response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)
@@ -519,7 +505,9 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		response = helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason)
 		response.Usage = usage
 	}
-	openai.HandleFinalResponse(c, info, response, false)
+	if err := openai.HandleFinalResponse(c, info, response, false); err != nil && !isGeminiDownstreamStop(c, info) {
+		return nil, types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+	}
 	return usage, nil
 }
 

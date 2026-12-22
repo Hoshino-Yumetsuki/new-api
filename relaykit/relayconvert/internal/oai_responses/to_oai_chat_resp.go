@@ -17,6 +17,10 @@ const (
 	responsesEventFailed                    = "response.failed"
 	responsesEventError                     = "response.error"
 	responsesEventOutputTextDelta           = "response.output_text.delta"
+	responsesEventOutputTextDone            = "response.output_text.done"
+	responsesEventRefusalDelta              = "response.refusal.delta"
+	responsesEventRefusalDone               = "response.refusal.done"
+	responsesEventContentPartDone           = "response.content_part.done"
 	responsesEventOutputTextAnnotationAdded = "response.output_text.annotation.added"
 	responsesEventOutputItemAdded           = "response.output_item.added"
 	responsesEventOutputItemDone            = "response.output_item.done"
@@ -26,6 +30,7 @@ const (
 	responsesEventCustomToolInputDone       = "response.custom_tool_call_input.done"
 	responsesEventReasoningSummaryDelta     = "response.reasoning_summary_text.delta"
 	responsesEventReasoningSummaryDone      = "response.reasoning_summary_text.done"
+	responsesEventReasoningSummaryPartDone  = "response.reasoning_summary_part.done"
 	responsesEventReasoningTextDelta        = "response.reasoning_text.delta"
 	responsesEventReasoningTextDone         = "response.reasoning_text.done"
 	responsesOutputTypeFunctionCall         = "function_call"
@@ -303,23 +308,196 @@ func reasoningOutputText(output *dto.ResponsesOutput) string {
 		return ""
 	}
 	var text strings.Builder
-	hasContentText := false
-	for _, part := range output.Content {
-		if part.Text != "" {
-			hasContentText = true
-			break
-		}
-	}
-	if hasContentText {
-		for _, part := range output.Content {
-			appendSeparatedText(&text, part.Text)
-		}
-		return text.String()
-	}
-	for _, part := range output.Summary {
+	for _, part := range responsesOutputTextParts(output) {
 		appendSeparatedText(&text, part.Text)
 	}
 	return text.String()
+}
+
+// Responses text completion frames contain snapshots of one part, not of
+// everything already emitted by the output item or response.
+type responsesTextPart struct {
+	value           strings.Builder
+	annotationCount int
+}
+
+func (p *responsesTextPart) append(text string, snapshot bool) string {
+	if snapshot {
+		var ok bool
+		text, ok = strings.CutPrefix(text, p.value.String())
+		if !ok {
+			// A conflicting snapshot cannot replace bytes already sent.
+			return ""
+		}
+	}
+	p.value.WriteString(text)
+	return text
+}
+
+type responsesTextParts map[int]*responsesTextPart
+
+func (p *responsesTextParts) part(index int) *responsesTextPart {
+	if *p == nil {
+		*p = make(responsesTextParts)
+	}
+	part := (*p)[index]
+	if part == nil {
+		part = &responsesTextPart{}
+		(*p)[index] = part
+	}
+	return part
+}
+
+func responsesEventTextPart(event *dto.ResponsesStreamResponse) (kind string, index int, text string, snapshot bool) {
+	partIndex := event.ContentIndex
+	switch event.Type {
+	case responsesEventOutputTextDelta, responsesEventOutputTextDone, responsesEventOutputTextAnnotationAdded, responsesEventRefusalDelta, responsesEventRefusalDone:
+		kind = responsesOutputTypeMessage
+	case responsesEventContentPartDone:
+		if event.Part != nil && (event.Part.Type == "output_text" || event.Part.Type == "refusal") {
+			kind = responsesOutputTypeMessage
+		}
+	case responsesEventReasoningSummaryDelta, responsesEventReasoningSummaryDone, responsesEventReasoningSummaryPartDone:
+		kind = responsesOutputTypeReasoning
+		partIndex = event.SummaryIndex
+	case responsesEventReasoningTextDelta, responsesEventReasoningTextDone:
+		kind = responsesOutputTypeReasoning
+	}
+	if partIndex != nil {
+		index = *partIndex
+	}
+	switch event.Type {
+	case responsesEventOutputTextDelta, responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta, responsesEventRefusalDelta:
+		return kind, index, event.Delta, false
+	}
+	if event.Refusal != nil {
+		text = *event.Refusal
+	} else if event.Text != nil {
+		text = *event.Text
+	} else if event.Part != nil {
+		text = event.Part.Text
+		if event.Part.Type == "refusal" {
+			text = event.Part.Refusal
+		}
+	}
+	return kind, index, text, true
+}
+
+func isResponsesTextOutput(output *dto.ResponsesOutput) bool {
+	return output.Type == responsesOutputTypeReasoning || isResponsesAssistantMessage(output)
+}
+
+func isResponsesAssistantMessage(output *dto.ResponsesOutput) bool {
+	return output.Type == responsesOutputTypeMessage && (output.Role == "" || output.Role == "assistant")
+}
+
+type responsesStreamItem struct {
+	Type          string
+	ID            string
+	indexed       bool
+	Parts         responsesTextParts
+	lastReasoning *responsesTextPart
+}
+
+func (item *responsesStreamItem) reasoningDelta(part *responsesTextPart, delta string) string {
+	if previous := item.lastReasoning; previous != nil && previous != part && part.value.Len() == len(delta) {
+		delta = responsesReasoningSeparator(previous.value.String(), delta) + delta
+	}
+	item.lastReasoning = part
+	return delta
+}
+
+type responsesStreamItems struct {
+	items   []*responsesStreamItem
+	byIndex map[int]*responsesStreamItem
+	byID    map[string]*responsesStreamItem
+}
+
+func (s *responsesStreamItems) findItem(event *dto.ResponsesStreamResponse, kind string) *responsesStreamItem {
+	id := responseStreamEventItemID(event)
+	if item := s.byID[id]; item != nil {
+		return item
+	}
+	if event.OutputIndex != nil {
+		if item := s.byIndex[*event.OutputIndex]; item != nil && item.Type == kind && (id == "" || item.ID == "") {
+			return item
+		}
+	}
+	for i := len(s.items) - 1; i >= 0; i-- {
+		item := s.items[i]
+		if item.Type == kind && (!item.indexed || event.OutputIndex == nil) && (item.ID == "" || id == "") {
+			return item
+		}
+	}
+	return nil
+}
+
+func (s *responsesStreamItems) ensureItem(event *dto.ResponsesStreamResponse, kind string) *responsesStreamItem {
+	item := s.findItem(event, kind)
+	if item == nil {
+		item = &responsesStreamItem{Type: kind}
+		s.items = append(s.items, item)
+	}
+	if event.OutputIndex != nil {
+		if s.byIndex == nil {
+			s.byIndex = make(map[int]*responsesStreamItem)
+		}
+		item.indexed = true
+		s.byIndex[*event.OutputIndex] = item
+	}
+	if id := responseStreamEventItemID(event); id != "" {
+		if s.byID == nil {
+			s.byID = make(map[string]*responsesStreamItem)
+		}
+		item.ID = id
+		s.byID[id] = item
+	}
+	return item
+}
+
+func responsesOutputTextParts(output *dto.ResponsesOutput) func(func(int, dto.ResponsesOutputContent) bool) {
+	return func(yield func(int, dto.ResponsesOutputContent) bool) {
+		if output.Type == responsesOutputTypeReasoning {
+			for _, part := range output.Content {
+				if part.Text != "" {
+					for i, content := range output.Content {
+						if !yield(i, content) {
+							return
+						}
+					}
+					return
+				}
+			}
+			for i, part := range output.Summary {
+				if !yield(i, dto.ResponsesOutputContent{Type: part.Type, Text: part.Text}) {
+					return
+				}
+			}
+			return
+		}
+		for i, part := range output.Content {
+			if part.Type == "refusal" {
+				part.Type, part.Text = "output_text", part.Refusal
+			}
+			if part.Type == "output_text" && !yield(i, part) {
+				return
+			}
+		}
+	}
+}
+
+func responsesToolInput(item *dto.ResponsesOutput) string {
+	if item.Type == responsesOutputTypeCustomToolCall {
+		return item.InputString()
+	}
+	return item.ArgumentsString()
+}
+
+func responsesToolInputDone(event *dto.ResponsesStreamResponse) *string {
+	if event.Type == responsesEventCustomToolInputDone {
+		return event.Input
+	}
+	return event.Arguments
 }
 
 func appendSeparatedText(builder *strings.Builder, text string) {
@@ -328,19 +506,22 @@ func appendSeparatedText(builder *strings.Builder, text string) {
 	}
 	if builder.Len() > 0 {
 		current := builder.String()
-		trailingNewlines := 0
-		for index := len(current) - 1; index >= 0 && trailingNewlines < 2 && current[index] == '\n'; index-- {
-			trailingNewlines++
-		}
-		leadingNewlines := 0
-		for leadingNewlines < len(text) && leadingNewlines < 2 && text[leadingNewlines] == '\n' {
-			leadingNewlines++
-		}
-		for missing := 2 - trailingNewlines - leadingNewlines; missing > 0; missing-- {
-			builder.WriteByte('\n')
-		}
+		builder.WriteString(responsesReasoningSeparator(current, text))
 	}
 	builder.WriteString(text)
+}
+
+func responsesReasoningSeparator(previous, next string) string {
+	trailing := len(previous) - len(strings.TrimRight(previous, "\n"))
+	leading := len(next) - len(strings.TrimLeft(next, "\n"))
+	switch 2 - trailing - leading {
+	case 2:
+		return "\n\n"
+	case 1:
+		return "\n"
+	default:
+		return ""
+	}
 }
 
 func responseStatusString(resp *dto.OpenAIResponsesResponse) string {

@@ -182,6 +182,9 @@ func FlushWriter(c *gin.Context) (err error) {
 	// stored write error from an error-aware writer underneath them.
 	var writer http.ResponseWriter = c.Writer
 	for {
+		if flusher, ok := writer.(interface{ LastFlushError() error }); ok {
+			return flusher.LastFlushError()
+		}
 		if flusher, ok := writer.(interface{ FlushError() error }); ok {
 			return flusher.FlushError()
 		}
@@ -216,20 +219,11 @@ func SetEventStreamHeaders(c *gin.Context) {
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
-	if requestContextDone(c) {
-		return nil
-	}
-
 	jsonData, err := common.Marshal(resp)
 	if err != nil {
-		common.SysError(common.LogText("error marshalling stream response: %s", err.Error()))
-	} else {
-		jsonData = service.RestoreResponseModel(c, jsonData)
-		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
+		return fmt.Errorf("error marshalling stream response: %w", err)
 	}
-	_ = FlushWriter(c)
-	return nil
+	return writeStreamEvent(c, resp.Type, string(jsonData))
 }
 
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
@@ -340,7 +334,9 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
 		return
 	}
-	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
+	// A keepalive may have committed HTTP 200. Preserve the real status for
+	// the next gateway's retry policy, in particular for 504 and 524.
+	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...), "status_code": apiError.StatusCode})
 	Done(c)
 }
 

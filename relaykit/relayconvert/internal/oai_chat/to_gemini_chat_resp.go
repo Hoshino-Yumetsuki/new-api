@@ -130,7 +130,7 @@ func StreamResponseOpenAI2Gemini(openAIResponse *dto.ChatCompletionsStreamRespon
 	hasContent := false
 	hasFinishReason := false
 	for _, choice := range openAIResponse.Choices {
-		if len(choice.Delta.GetContentString()) > 0 || (choice.Delta.ToolCalls != nil && len(choice.Delta.ToolCalls) > 0) {
+		if choice.Delta.GetContentString() != "" || choice.Delta.GetReasoningContent() != "" || len(choice.Delta.ToolCalls) > 0 {
 			hasContent = true
 		}
 		if choice.FinishReason != nil {
@@ -174,21 +174,8 @@ func StreamResponseOpenAI2Gemini(openAIResponse *dto.ChatCompletionsStreamRespon
 			SafetyRatings: []dto.GeminiChatSafetyRating{},
 		}
 
-		// 设置结束原因
 		if choice.FinishReason != nil {
-			var finishReason string
-			switch *choice.FinishReason {
-			case "stop":
-				finishReason = "STOP"
-			case "length":
-				finishReason = "MAX_TOKENS"
-			case "content_filter":
-				finishReason = "SAFETY"
-			case "tool_calls":
-				finishReason = "STOP"
-			default:
-				finishReason = "STOP"
-			}
+			finishReason := geminiFinishReason(*choice.FinishReason)
 			candidate.FinishReason = &finishReason
 		}
 
@@ -198,27 +185,13 @@ func StreamResponseOpenAI2Gemini(openAIResponse *dto.ChatCompletionsStreamRespon
 			Parts: make([]dto.GeminiPart, 0),
 		}
 
-		// 处理工具调用
-		if choice.Delta.ToolCalls != nil {
-			for _, toolCall := range choice.Delta.ToolCalls {
-				part := dto.GeminiPart{
-					FunctionCall: &dto.FunctionCall{
-						ID:           toolCall.ID,
-						FunctionName: toolCall.Function.Name,
-						Arguments:    geminiFunctionArguments(toolCall.Function.Arguments),
-					},
-				}
-				content.Parts = append(content.Parts, part)
-			}
-		} else {
-			// 处理文本内容
-			textContent := choice.Delta.GetContentString()
-			if textContent != "" {
-				part := dto.GeminiPart{
-					Text: textContent,
-				}
-				content.Parts = append(content.Parts, part)
-			}
+		content.Parts = appendGeminiChatDeltaText(content.Parts, choice.Delta)
+		for _, toolCall := range choice.Delta.ToolCalls {
+			content.Parts = append(content.Parts, dto.GeminiPart{FunctionCall: &dto.FunctionCall{
+				ID:           toolCall.ID,
+				FunctionName: toolCall.Function.Name,
+				Arguments:    geminiFunctionArguments(toolCall.Function.Arguments),
+			}})
 		}
 
 		candidate.Content = content
@@ -263,7 +236,7 @@ func (s *ChatToGeminiStreamState) ConvertChunk(openAIResponse *dto.ChatCompletio
 	candidates := make([]dto.GeminiChatCandidate, 0, len(openAIResponse.Choices))
 	for _, choice := range openAIResponse.Choices {
 		s.seenChoices[choice.Index] = true
-		hasText := choice.Delta.GetContentString() != ""
+		hasText := choice.Delta.GetContentString() != "" || choice.Delta.GetReasoningContent() != ""
 		hasToolDelta := len(choice.Delta.ToolCalls) > 0
 		hasFinish := choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != ""
 		if s.finishedChoices[choice.Index] {
@@ -290,9 +263,7 @@ func (s *ChatToGeminiStreamState) ConvertChunk(openAIResponse *dto.ChatCompletio
 				Parts: make([]dto.GeminiPart, 0),
 			},
 		}
-		if hasText {
-			candidate.Content.Parts = append(candidate.Content.Parts, dto.GeminiPart{Text: choice.Delta.GetContentString()})
-		}
+		candidate.Content.Parts = appendGeminiChatDeltaText(candidate.Content.Parts, choice.Delta)
 		if hasFinish {
 			parts, err := s.finishChoice(choice.Index)
 			if err != nil {
@@ -533,6 +504,16 @@ func geminiFunctionArguments(raw string) map[string]any {
 	// Preserve historically accepted malformed/non-object input without
 	// emitting a non-object Gemini args value.
 	return map[string]any{"arguments": raw}
+}
+
+func appendGeminiChatDeltaText(parts []dto.GeminiPart, delta dto.ChatCompletionsStreamResponseChoiceDelta) []dto.GeminiPart {
+	if thought := delta.GetReasoningContent(); thought != "" {
+		parts = append(parts, dto.GeminiPart{Text: thought, Thought: true})
+	}
+	if text := delta.GetContentString(); text != "" {
+		parts = append(parts, dto.GeminiPart{Text: text})
+	}
+	return parts
 }
 
 func geminiFinishReason(finishReason string) string {

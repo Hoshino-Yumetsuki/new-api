@@ -615,12 +615,14 @@ func ResponsesArgumentsString(arguments json.RawMessage) string {
 type ResponsesOutputContent struct {
 	Type        string `json:"type"`
 	Text        string `json:"text"`
+	Refusal     string `json:"refusal,omitempty"`
 	Annotations []any  `json:"annotations"`
 }
 
 type ResponsesReasoningSummaryPart struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Refusal string `json:"refusal,omitempty"`
 }
 
 const (
@@ -655,6 +657,7 @@ type ResponsesStreamResponse struct {
 	Input           *string                  `json:"input,omitempty"`
 	Name            string                   `json:"name,omitempty"`
 	Text            *string                  `json:"text,omitempty"`
+	Refusal         *string                  `json:"refusal,omitempty"`
 	Item            *ResponsesOutput         `json:"item,omitempty"`
 	SequenceNumber  *int                     `json:"sequence_number,omitempty"`
 	Annotation      json.RawMessage          `json:"annotation,omitempty"`

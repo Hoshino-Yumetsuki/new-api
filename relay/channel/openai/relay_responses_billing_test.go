@@ -99,6 +99,7 @@ func (w *responsesLifecycleWriter) Flush() {
 }
 
 func (w *responsesLifecycleWriter) FlushError() error {
+	w.Flush()
 	return w.flushErr
 }
 

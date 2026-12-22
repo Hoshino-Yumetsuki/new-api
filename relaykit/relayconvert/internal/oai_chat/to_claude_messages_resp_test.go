@@ -305,6 +305,39 @@ func TestStreamResponseOpenAI2ClaudeStartsAllInitialToolBlocks(t *testing.T) {
 	assert.Equal(t, "message_stop", finishResponses[3].Type)
 
 }
+
+func TestStreamResponseOpenAI2ClaudeUsageSnapshotsDoNotEndMessage(t *testing.T) {
+	info := &convmeta.Values{SendResponseCount: 1}
+	start := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{
+		Usage: &dto.Usage{PromptTokens: 42, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 8}},
+	}, info)
+	require.Len(t, start, 1)
+	require.Equal(t, "message_start", start[0].Type)
+	assert.Equal(t, 34, start[0].Message.Usage.InputTokens)
+
+	info.SendResponseCount++
+	interim := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{Usage: &dto.Usage{CompletionTokens: 1}}, info)
+	assert.Empty(t, interim)
+	info.SendResponseCount++
+	delta := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{
+			Delta: dto.ChatCompletionsStreamResponseChoiceDelta{Content: ptr("summary")}, FinishReason: ptr("length"),
+		}},
+	}, info)
+	require.Len(t, delta, 2)
+	assert.Equal(t, "summary", *delta[1].Delta.Text)
+	info.SendResponseCount++
+	tail := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{Usage: &dto.Usage{CompletionTokens: 3}}, info)
+	require.Len(t, tail, 3)
+	assert.Equal(t, "content_block_stop", tail[0].Type)
+	assert.Equal(t, "max_tokens", *tail[1].Delta.StopReason)
+	assert.Equal(t, 34, tail[1].Usage.InputTokens)
+	assert.Equal(t, 8, tail[1].Usage.CacheReadInputTokens)
+	assert.Equal(t, 3, tail[1].Usage.OutputTokens)
+	assert.Equal(t, "message_stop", tail[2].Type)
+	assert.Empty(t, FinalizeStreamResponseOpenAI2Claude(info))
+}
+
 func TestStreamResponseOpenAI2ClaudeKeepsFinalDeltaBeforeUsage(t *testing.T) {
 	info := &convmeta.Values{
 		SendResponseCount: 1,

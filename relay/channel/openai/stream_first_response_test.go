@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,11 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -257,6 +262,189 @@ func TestOaiStreamHandlerFinalDeltaAndUsage(t *testing.T) {
 				assert.Equal(t, 9, got.TotalTokens)
 				assert.NotContains(t, body, `"usage"`)
 				assert.Equal(t, 1, strings.Count(body, "data: [DONE]"))
+			}
+		})
+	}
+}
+
+func TestOaiStreamHandlerClaudeSummary(t *testing.T) {
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+	const start = `data: {"id":"summary","model":"gpt-test","choices":[],"usage":{"prompt_tokens":42,"prompt_tokens_details":{"cached_tokens":8}}}` + "\n\n"
+	const first = `data: {"choices":[{"delta":{"content":"first"}}]}` + "\n\n"
+	const interim = `data: {"choices":[],"usage":{"completion_tokens":1}}` + "\n\n"
+	const last = `data: {"choices":[{"delta":{"content":"last"},"finish_reason":"length"}]}` + "\n\n"
+	const usage = `data: {"choices":[],"usage":{"completion_tokens":3}}` + "\n\n"
+	const tool = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	for _, tc := range []struct {
+		name, frames, reason string
+		want                 []string
+	}{
+		{"usage before and between deltas", first + interim + last + usage + "data: [DONE]\n\n", "max_tokens", []string{`"text":"first"`, `"text":"last"`}},
+		{"finish and usage without DONE", tool + usage, "tool_use", []string{`"name":"lookup"`, `"partial_json":"{}"`}},
+		{"DONE without finish reason", first + usage + "data: [DONE]\n\n", "end_turn", []string{`"text":"first"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, resp, info := newResponsesChatTestContext(t, start+tc.frames, true)
+			info.RelayFormat = types.RelayFormatClaude
+			info.SetEstimatePromptTokens(413000)
+			got, apiErr := OaiStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, got)
+			assert.Equal(t, 42, got.PromptTokens)
+			assert.Equal(t, 3, got.CompletionTokens)
+			assert.Equal(t, 45, got.TotalTokens)
+			assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			body := w.Body.String()
+			assert.Equal(t, 1, strings.Count(body, "event: message_start\n"))
+			assert.Equal(t, 1, strings.Count(body, "event: message_stop\n"))
+			requireOrderedSubstrings(t, body, "event: message_start", "event: content_block_start", tc.want[0])
+			requireOrderedSubstrings(t, body, tc.want...)
+			requireOrderedSubstrings(t, body, tc.want[len(tc.want)-1], "event: content_block_stop", "event: message_delta", "event: message_stop")
+			var startEvent, endEvent dto.ClaudeResponse
+			for line := range strings.SplitSeq(body, "\n") {
+				if data, ok := strings.CutPrefix(line, "data: "); ok {
+					var event dto.ClaudeResponse
+					require.NoError(t, common.UnmarshalJsonStr(data, &event))
+					switch event.Type {
+					case "message_start":
+						startEvent = event
+					case "message_delta":
+						endEvent = event
+					}
+				}
+			}
+			require.NotNil(t, startEvent.Message)
+			assert.Equal(t, "summary", startEvent.Message.Id)
+			require.NotNil(t, startEvent.Message.Usage)
+			assert.Equal(t, 34, startEvent.Message.Usage.InputTokens)
+			assert.Equal(t, 8, startEvent.Message.Usage.CacheReadInputTokens)
+			require.NotNil(t, endEvent.Usage)
+			assert.Equal(t, 3, endEvent.Usage.OutputTokens)
+			require.NotNil(t, endEvent.Delta)
+			assert.Equal(t, common.GetPointer(tc.reason), endEvent.Delta.StopReason)
+		})
+	}
+}
+
+func TestOaiStreamHandlerStreamFailures(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+	const timeout = `{"error":{"message":"upstream timeout","type":"upstream_error"},"status_code":524}`
+	const errFrame = "data: " + timeout + "\n\ndata: [DONE]\n\n"
+	const meta = `data: {"choices":[],"usage":{"prompt_tokens":42}}` + "\n\n"
+	const role = `data: {"choices":[{"delta":{"role":"assistant"}}]}` + "\n\n"
+	const text = `data: {"choices":[{"delta":{"content":"actual summary output"}}]}` + "\n\n"
+	const finish = `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":3}}` + "\n\n"
+	for _, tc := range []struct {
+		name, body     string
+		status         int
+		started, retry bool
+	}{
+		{"524 after heartbeat", ": PING\n\n" + errFrame, 524, false, false},
+		{"524 in JSON instead of SSE", timeout, 524, false, false},
+		{"recoverable error before output", meta + `data: {"error":{"message":"unavailable"},"status_code":503}`, 503, false, true},
+		{"error after message start", role + `data: {"error":"unavailable","status_code":503}`, 503, true, false},
+		{"usage only", meta + "data: [DONE]\n\n", 502, false, true},
+		{"empty assistant", role + finish + "data: [DONE]\n\n", 502, true, false},
+		{"truncated after role", role, 502, true, false},
+		{"bad frame", "data: {bad\n\n", 502, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, resp, info := newResponsesChatTestContext(t, tc.body, true)
+			info.RelayFormat = types.RelayFormatClaude
+			got, apiErr := OaiStreamHandler(c, info, resp)
+			require.NotNil(t, apiErr)
+			assert.Nil(t, got)
+			assert.Equal(t, tc.status, apiErr.StatusCode)
+			assert.Equal(t, tc.status, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
+			assert.Equal(t, tc.retry, service.ShouldRetryRelayError(c, apiErr, 1))
+			assert.Equal(t, tc.started, w.Body.Len() > 0)
+			assert.NotContains(t, w.Body.String(), "message_stop")
+		})
+	}
+	t.Run("timeout after Chat keepalive crosses both gateways", func(t *testing.T) {
+		c, w, resp, info := newResponsesChatTestContext(t, errFrame, true)
+		helper.SetEventStreamHeaders(c)
+		require.NoError(t, helper.PingData(c))
+		_, apiErr := OaiStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		helper.StreamErrorData(c, info.RelayFormat, apiErr)
+		require.Equal(t, http.StatusOK, w.Code)
+		c, downstream, resp, info := newResponsesChatTestContext(t, w.Body.String(), true)
+		info.RelayFormat = types.RelayFormatClaude
+		got, apiErr := OaiStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, got)
+		assert.Equal(t, 524, apiErr.StatusCode)
+		assert.False(t, service.ShouldRetryRelayError(c, apiErr, 1))
+		assert.Empty(t, downstream.Body.String())
+	})
+	for _, tc := range []struct {
+		name, tail         string
+		status, completion int
+	}{
+		{"bare EOF", "", 502, 0},
+		{"broken JSON", "data: {bad\n\n", 502, 0},
+		{"524 after finish", finish + errFrame, 524, 3},
+		{"usage on failure", `data: {"error":"interrupted","status_code":504,"usage":{"completion_tokens":9}}`, 504, 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, resp, info := newResponsesChatTestContext(t, meta+text+tc.tail, true)
+			info.RelayFormat = types.RelayFormatClaude
+			info.SetEstimatePromptTokens(413000)
+			got, apiErr := OaiStreamHandler(c, info, resp)
+			require.Nil(t, apiErr, "never retry after delivering text")
+			require.NotNil(t, got)
+			assert.Equal(t, 42, got.PromptTokens)
+			if tc.completion > 0 {
+				assert.Equal(t, tc.completion, got.CompletionTokens)
+			} else {
+				assert.Positive(t, got.CompletionTokens)
+				assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			}
+			assert.Equal(t, tc.status, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
+			requireOrderedSubstrings(t, w.Body.String(), "actual summary output", "event: error\n")
+			assert.Equal(t, 1, strings.Count(w.Body.String(), "event: error\n"))
+			assert.NotContains(t, w.Body.String(), "message_stop")
+		})
+	}
+}
+
+func TestOaiStreamHandlerDownstreamStop(t *testing.T) {
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+	const data = `data: {"choices":[{"delta":{"content":"partial"}}],"usage":{"prompt_tokens":42,"completion_tokens":5}}` + "\n\n"
+	for _, disconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disconnect=%t", disconnect), func(t *testing.T) {
+			body := &responsesLifecycleBody{data: strings.NewReader(data), waiting: make(chan struct{}), closed: make(chan struct{})}
+			w := &responsesLifecycleWriter{ResponseRecorder: httptest.NewRecorder(), body: body, needle: `"text":"partial"`}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if disconnect {
+				w.cancel = cancel
+				w.waitForCleanup = true
+			} else {
+				w.flushErr = io.ErrClosedPipe
+			}
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"}}
+			got, apiErr := OaiStreamHandler(c, info, &http.Response{Body: body})
+			assert.NotContains(t, w.Body.String(), "message_stop")
+			if disconnect {
+				require.Nil(t, apiErr)
+				require.NotNil(t, got)
+				assert.Equal(t, 5, got.CompletionTokens)
+				assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+			} else {
+				require.NotNil(t, apiErr)
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				assert.Contains(t, apiErr.Error(), io.ErrClosedPipe.Error())
 			}
 		})
 	}

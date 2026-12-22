@@ -8,6 +8,7 @@ import (
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -130,21 +131,36 @@ func TestProcessHeaderOverride_RuntimeOverrideIsFinalHeaderMap(t *testing.T) {
 func TestStreamingTextUpstreamEncoding(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	c.Request.Header.Set("Accept", "*/*")
 	c.Request.Header.Set("Accept-Encoding", "gzip")
-	for _, mode := range []int{constant.RelayModeChatCompletions, constant.RelayModeResponses} {
-		info := &relaycommon.RelayInfo{RelayMode: mode, ChannelMeta: &relaycommon.ChannelMeta{}}
+	for _, tc := range []struct {
+		mode             int
+		client, upstream types.RelayFormat
+		accept           string
+	}{
+		{constant.RelayModeChatCompletions, types.RelayFormatOpenAI, types.RelayFormatOpenAI, "*/*"},
+		{constant.RelayModeResponses, types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponses, "application/json"},
+		{constant.RelayModeUnknown, types.RelayFormatClaude, types.RelayFormatOpenAI, "application/json"},
+		{constant.RelayModeUnknown, types.RelayFormatClaude, types.RelayFormatOpenAIResponses, "application/json"},
+	} {
+		c.Request.Header.Set("Accept", tc.accept)
+		info := &relaycommon.RelayInfo{RelayMode: tc.mode, RelayFormat: tc.client, ChannelMeta: &relaycommon.ChannelMeta{}}
+		info.InitRequestConversionChain()
+		info.AppendRequestConversion(tc.upstream)
 		h := make(http.Header)
 		SetupApiRequestHeader(info, c, &h)
 		assert.Empty(t, h.Get("Accept-Encoding"))
+		assert.Equal(t, tc.accept, h.Get("Accept"))
 		info.IsStream = true
 		SetupApiRequestHeader(info, c, &h)
-		assert.Equal(t, "identity", h.Get("Accept-Encoding"))
-		assert.Equal(t, "*/*", h.Get("Accept"))
-		info.HeadersOverride = map[string]any{"Accept-Encoding": "gzip"}
+		info.HeadersOverride = map[string]any{"*": ""}
 		req := &http.Request{Header: h}
 		require.NoError(t, ApplyHeaderOverride(info, c, req))
+		assert.Equal(t, "identity", h.Get("Accept-Encoding"))
+		assert.Equal(t, "text/event-stream", h.Get("Accept"))
+		info.HeadersOverride = map[string]any{"Accept-Encoding": "gzip", "Accept": "application/custom"}
+		require.NoError(t, ApplyHeaderOverride(info, c, req))
 		assert.Equal(t, "gzip", req.Header.Get("Accept-Encoding"))
+		assert.Equal(t, "application/custom", req.Header.Get("Accept"))
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -251,6 +252,7 @@ func TestResponseModelSharedResponsesAccumulator(t *testing.T) {
 }
 
 func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	info := &relaycommon.RelayInfo{
@@ -260,6 +262,7 @@ func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {
 	_, apiErr := openai.OaiResponsesToChatBufferedStreamHandler(c, info, &http.Response{
 		StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
 	})
-	require.Nil(t, apiErr)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
 	assert.Nil(t, info.ResponseModel)
 }

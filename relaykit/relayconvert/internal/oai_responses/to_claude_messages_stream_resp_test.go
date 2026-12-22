@@ -95,6 +95,76 @@ func TestResponsesToClaudeStreamDoesNotRepeatBlocksFromDoneAndCompletedEvents(t 
 	assert.Empty(t, repeated)
 }
 
+func TestResponsesToClaudeStreamCompletesIndexedTextAndCustomTool(t *testing.T) {
+	customInput := "a \"quote\"\nand a \\ slash"
+	inputJSON, err := kitutil.Marshal(customInput)
+	require.NoError(t, err)
+	message := dto.ResponsesOutput{Type: responsesOutputTypeMessage, ID: "msg", Role: "assistant", Content: []dto.ResponsesOutputContent{
+		{Type: "output_text", Text: "first"}, {Type: "output_text", Text: "second"}, {Type: "output_text", Text: "terminal"},
+	}}
+	tool := dto.ResponsesOutput{Type: responsesOutputTypeCustomToolCall, ID: "ct", CallId: "call", Name: "edit", Input: inputJSON}
+	response := &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{message, tool}}
+	events := []dto.ResponsesStreamResponse{
+		{Type: responsesEventOutputTextDelta, OutputIndex: intPointer(0), ContentIndex: intPointer(0), Delta: "fir"},
+		{Type: responsesEventOutputTextDone, OutputIndex: intPointer(0), ContentIndex: intPointer(0), Text: &message.Content[0].Text},
+		{Type: responsesEventOutputTextDone, OutputIndex: intPointer(0), ContentIndex: intPointer(1), Text: &message.Content[1].Text},
+		{Type: responsesEventOutputItemDone, OutputIndex: intPointer(0), Item: &message},
+		{Type: responsesEventOutputItemAdded, OutputIndex: intPointer(1), Item: &dto.ResponsesOutput{Type: tool.Type, ID: tool.ID, CallId: tool.CallId, Name: tool.Name}},
+		{Type: responsesEventCustomToolInputDelta, OutputIndex: intPointer(1), Delta: `a "quote"`},
+		{Type: responsesEventCustomToolInputDone, OutputIndex: intPointer(1), Input: &customInput},
+		{Type: responsesEventCompleted, Response: response},
+	}
+	state := NewResponsesToClaudeStreamState("msg", "gpt-test")
+	var output []*dto.ClaudeResponse
+	for i := range events {
+		converted, _, err := state.ConvertChunk(&events[i], 0)
+		require.NoError(t, err)
+		output = append(output, converted...)
+		if i == 0 {
+			assert.Equal(t, "fir", joinedClaudeDeltas(converted, "text_delta"))
+		}
+	}
+	assert.Equal(t, "firstsecondterminal", joinedClaudeDeltas(output, "text_delta"))
+	starts := responsesOfType(output, "content_block_start")
+	require.Len(t, starts, 4)
+	assert.Equal(t, "call", starts[3].ContentBlock.Id)
+	assert.Equal(t, "edit", starts[3].ContentBlock.Name)
+	assert.Len(t, responsesOfType(output, "content_block_stop"), 4)
+	messageDeltas := responsesOfType(output, "message_delta")
+	require.Len(t, messageDeltas, 1)
+	require.NotNil(t, messageDeltas[0].Delta.StopReason)
+	assert.Equal(t, "tool_use", *messageDeltas[0].Delta.StopReason)
+
+	var input map[string]any
+	require.NoError(t, kitutil.Unmarshal([]byte(joinedClaudeDeltas(output, "input_json_delta")), &input))
+	assert.Equal(t, map[string]any{"input": customInput}, input)
+}
+
+func TestClaudeToolCallKeepsLateCallID(t *testing.T) {
+	state := NewResponsesToClaudeStreamState("msg", "test")
+	item := dto.ResponsesOutput{Type: "function_call", ID: "fc_1", Name: "lookup"}
+	event := dto.ResponsesStreamResponse{Type: responsesEventOutputItemAdded, Item: &item, OutputIndex: intPointer(0)}
+	start, _, err := state.ConvertChunk(&event, 0)
+	require.NoError(t, err)
+	args, _, err := state.ConvertChunk(&dto.ResponsesStreamResponse{Type: responsesEventFunctionArgsDelta, ItemID: item.ID, Delta: `{"q":1}`}, 0)
+	require.NoError(t, err)
+	event.Type = responsesEventOutputItemDone
+	done, _, err := state.ConvertChunk(&event, 0)
+	require.NoError(t, err)
+	all := append(append(start, args...), done...)
+	assert.Empty(t, responsesOfType(all, "content_block_start"))
+	item.CallId = "call_1"
+	end, _, err := state.ConvertChunk(&dto.ResponsesStreamResponse{
+		Type: responsesEventCompleted, Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{item}},
+	}, 0)
+	require.NoError(t, err)
+	all = append(all, end...)
+	starts := responsesOfType(all, "content_block_start")
+	require.Len(t, starts, 1)
+	assert.Equal(t, "call_1", starts[0].ContentBlock.Id)
+	assert.JSONEq(t, `{"q":1}`, joinedClaudeDeltas(all, "input_json_delta"))
+}
+
 func responsesOfType(responses []*dto.ClaudeResponse, responseType string) []*dto.ClaudeResponse {
 	filtered := make([]*dto.ClaudeResponse, 0)
 	for _, response := range responses {

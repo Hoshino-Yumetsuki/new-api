@@ -3,6 +3,7 @@ package helper
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -434,6 +435,203 @@ func TestStreamScannerHandler_PingSentDuringSlowUpstream(t *testing.T) {
 		"expected at least 1 ping during slow stream with 1s interval; got %d", pingCount)
 }
 
+func TestStreamScannerHandler_TimesOutWhenUpstreamIsCompletelyIdle(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 1
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+
+	upstream, writer := io.Pipe()
+	body := &closeSignalReadCloser{Reader: upstream, closed: make(chan struct{})}
+	t.Cleanup(func() {
+		_ = body.Close()
+		_ = writer.Close()
+	})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+	done := make(chan struct{})
+	go func() {
+		StreamScannerHandler(c, &http.Response{Body: body}, info, func(string, *StreamResult) {})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream did not time out while upstream was idle")
+	}
+
+	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+	select {
+	case <-body.closed:
+	default:
+		t.Fatal("upstream body remained open after idle timeout")
+	}
+}
+
+func TestStreamScannerHandler_UpstreamBytesResetTimeoutBeforeAnSSELineCompletes(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 1
+	settings := operation_setting.GetGeneralSetting()
+	previousPingEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	t.Cleanup(func() {
+		constant.StreamingTimeout = previousTimeout
+		settings.PingIntervalEnabled = previousPingEnabled
+	})
+
+	upstream, writer := io.Pipe()
+	t.Cleanup(func() {
+		_ = upstream.Close()
+		_ = writer.Close()
+	})
+	writeDone := make(chan error, 1)
+	go func() {
+		for _, part := range []string{"data: ", "response", "\n", "data: [DONE]\n"} {
+			if _, err := io.WriteString(writer, part); err != nil {
+				writeDone <- err
+				return
+			}
+			time.Sleep(600 * time.Millisecond)
+		}
+		writeDone <- writer.Close()
+	}()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+	var received []string
+	done := make(chan struct{})
+	go func() {
+		StreamScannerHandler(c, &http.Response{Body: upstream}, info, func(data string, _ *StreamResult) {
+			received = append(received, data)
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream timed out while upstream bytes arrived before an SSE line completed")
+	}
+
+	require.NoError(t, <-writeDone)
+	assert.Equal(t, []string{"response"}, received)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+}
+
+func TestStreamScannerHandler_UpstreamHeartbeatsDoNotEndTheResponse(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 1
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+
+	upstream, writer := io.Pipe()
+	t.Cleanup(func() {
+		_ = upstream.Close()
+		_ = writer.Close()
+	})
+	go func() {
+		defer writer.Close()
+		for range 2 {
+			if _, err := fmt.Fprint(writer, ": keepalive\n\n"); err != nil {
+				return
+			}
+			time.Sleep(600 * time.Millisecond)
+		}
+		_, _ = fmt.Fprint(writer, "data: response\n\ndata: [DONE]\n\n")
+	}()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+	var received []string
+	done := make(chan struct{})
+	go func() {
+		StreamScannerHandler(c, &http.Response{Body: upstream}, info, func(data string, _ *StreamResult) {
+			received = append(received, data)
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("stream timed out while upstream heartbeats were arriving")
+	}
+
+	assert.Equal(t, []string{"response"}, received, "SSE comments keep the connection alive without becoming response events")
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+}
+
+func TestStreamScannerHandler_StopsUpstreamAfterDownstreamPingFails(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousInterval
+		constant.StreamingTimeout = previousTimeout
+	})
+
+	upstream, writer := io.Pipe()
+	body := &closeSignalReadCloser{Reader: upstream, closed: make(chan struct{})}
+	t.Cleanup(func() {
+		_ = body.Close()
+		_ = writer.Close()
+	})
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Writer = &pingFailResponseWriter{ResponseWriter: c.Writer}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	done := make(chan struct{})
+	go func() {
+		StreamScannerHandler(c, &http.Response{Body: body}, info, func(string, *StreamResult) {})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream scanner did not stop after a downstream ping failed")
+	}
+
+	assert.Equal(t, relaycommon.StreamEndReasonPingFail, info.StreamStatus.EndReason)
+	select {
+	case <-body.closed:
+	default:
+		t.Fatal("upstream body remained open after downstream ping failure")
+	}
+}
+
+type closeSignalReadCloser struct {
+	io.Reader
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *closeSignalReadCloser) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	if closer, ok := b.Reader.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+type pingFailResponseWriter struct {
+	gin.ResponseWriter
+}
+
+func (w *pingFailResponseWriter) Write(data []byte) (int, error) {
+	if string(data) == ": PING\n\n" {
+		return 0, fmt.Errorf("client stopped reading")
+	}
+	return w.ResponseWriter.Write(data)
+}
+
 func TestStreamScannerHandler_PingDisabledByRelayInfo(t *testing.T) {
 	setting := operation_setting.GetGeneralSetting()
 	oldEnabled := setting.PingIntervalEnabled
@@ -747,6 +945,29 @@ func (r *deadlineRecorder) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 
+func TestSetEventStreamHeadersPropagatesFlushFailure(t *testing.T) {
+	flushErr := errors.New("client stopped reading")
+	recorder := &flushErrorRecorder{ResponseRecorder: httptest.NewRecorder(), err: flushErr}
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	SetEventStreamHeaders(c)
+
+	require.ErrorIs(t, StringData(c, "hello"), flushErr)
+	assert.Contains(t, recorder.Body.String(), "data: hello\n\n")
+	assert.Equal(t, 1, recorder.flushes)
+}
+
+type flushErrorRecorder struct {
+	*httptest.ResponseRecorder
+	err     error
+	flushes int
+}
+
+func (r *flushErrorRecorder) FlushError() error {
+	r.flushes++
+	return r.err
+}
+
 func TestStreamWriteBudget(t *testing.T) {
 	start := time.Unix(1_800_000_000, 0)
 	var budget StreamWriteBudget
@@ -777,6 +998,7 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 
 	require.NotEmpty(t, recorder.deadlines)
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
+	assert.Equal(t, time.Time{}, recorder.deadlines[len(recorder.deadlines)-1], "a successful flush clears the write deadline")
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
 

@@ -90,21 +90,6 @@ func buildClaudeUsageFromOpenAIUsage(oaiUsage *dto.Usage) *dto.ClaudeUsage {
 	return sharedclaude.UsageFromOpenAI(oaiUsage)
 }
 
-func clientVisibleClaudeStreamUsage(state *convmeta.ClaudeConvertInfo, incoming *dto.Usage) *dto.ClaudeUsage {
-	prior := buildClaudeUsageFromOpenAIUsage(state.Usage)
-	converted := buildClaudeUsageFromOpenAIUsage(incoming)
-	if incoming != nil {
-		state.Usage = dto.MergeUsageNonZero(state.Usage, incoming)
-	}
-	if prior == nil {
-		return converted
-	}
-	if converted == nil {
-		return prior
-	}
-	return dto.MergeClaudeUsageNonZero(prior, converted)
-}
-
 func NormalizeCacheCreationSplit(totalTokens int, tokens5m int, tokens1h int) (int, int) {
 	return sharedclaude.NormalizeCacheCreationSplit(totalTokens, tokens5m, tokens1h)
 }
@@ -183,21 +168,18 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 			})
 		}
 	}
+	// Usage is a cumulative snapshot, not a terminal signal. Some providers
+	// report prompt/cache usage before the first choice or between deltas.
+	if openAIResponse.Usage != nil {
+		state.Usage = dto.MergeUsageNonZero(state.Usage, openAIResponse.Usage)
+	}
 	if info.GetSendResponseCount() == 1 {
-		// Client-visible Claude stream usage matches billing merge: first
-		// frame records first, a later non-zero field overrides, and a later
-		// zero/missing field never erases a first-frame positive. Anthropic
-		// clients treat message_delta as authoritative for the fields it
-		// carries, including a corrected input_tokens.
 		startUsage := &dto.ClaudeUsage{
 			InputTokens:  info.GetEstimatePromptTokens(),
 			OutputTokens: 0,
 		}
-		if openAIResponse.Usage != nil && dto.HasOpenAIUsageTokens(openAIResponse.Usage) {
-			if real := buildClaudeUsageFromOpenAIUsage(openAIResponse.Usage); real != nil {
-				startUsage = real
-			}
-			state.Usage = dto.MergeUsageNonZero(state.Usage, openAIResponse.Usage)
+		if dto.HasOpenAIUsageTokens(state.Usage) {
+			startUsage = buildClaudeUsageFromOpenAIUsage(state.Usage)
 		}
 		msg := &dto.ClaudeMediaMessage{
 			Id:    openAIResponse.Id,
@@ -211,42 +193,12 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 			Type:    "message_start",
 			Message: msg,
 		})
-
 	}
 
-	if len(openAIResponse.Choices) == 0 {
-		// Some OpenAI-compatible upstreams end with a usage-only SSE chunk.
-		oaiUsage := clientVisibleClaudeStreamUsage(state, openAIResponse.Usage)
-		if oaiUsage != nil {
-			appendStopOpenBlocks()
-			stopReason := stopReasonOpenAI2Claude(state.FinishReason)
-			if stopReason == "" {
-				stopReason = "end_turn"
-			}
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Type:  "message_delta",
-				Usage: oaiUsage,
-				Delta: &dto.ClaudeMediaMessage{
-					StopReason: kitutil.GetPointer[string](stopReason),
-				},
-			})
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Type: "message_stop",
-			})
-			state.Done = true
-		}
-		return claudeResponses
-	} else {
+	if len(openAIResponse.Choices) > 0 {
 		chosenChoice := openAIResponse.Choices[0]
-		doneChunk := chosenChoice.FinishReason != nil && *chosenChoice.FinishReason != ""
-		deferTerminal := false
-		if doneChunk {
+		if openAIResponse.IsFinished() {
 			state.FinishReason = *chosenChoice.FinishReason
-			if openAIResponse.Usage == nil && state.Usage == nil {
-				// Some upstreams emit the final delta and finish_reason before usage.
-				// Keep this delta and defer terminal events to the usage-only chunk.
-				deferTerminal = true
-			}
 		}
 
 		if len(chosenChoice.Delta.ToolCalls) > 0 {
@@ -397,31 +349,13 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 		}
 
 		appendCitationDeltas(chosenChoice.Delta.Annotations)
-
-		if (!deferTerminal && doneChunk) || state.Done {
-			oaiUsage := clientVisibleClaudeStreamUsage(state, openAIResponse.Usage)
-			if oaiUsage == nil {
-				// Some upstreams emit finish_reason first, then send a final usage-only chunk.
-				// Keep content blocks open until usage is available so the terminal message_delta
-				// can carry both usage and the final stop reason.
-				return claudeResponses
-			}
-			appendStopOpenBlocks()
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Type:  "message_delta",
-				Usage: oaiUsage,
-				Delta: &dto.ClaudeMediaMessage{
-					StopReason: kitutil.GetPointer[string](stopReasonOpenAI2Claude(state.FinishReason)),
-				},
-			})
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Type: "message_stop",
-			})
-			state.Done = true
-			return claudeResponses
-		}
 	}
 
+	// A prior usage snapshot need not include the last delta. Wait for usage
+	// on/after finish_reason, or let the caller finalize at the stream boundary.
+	if state.FinishReason != "" && openAIResponse.Usage != nil {
+		claudeResponses = append(claudeResponses, FinalizeStreamResponseOpenAI2Claude(info)...)
+	}
 	return claudeResponses
 }
 
@@ -438,7 +372,7 @@ func FinalizeStreamResponseOpenAI2Claude(info convmeta.Meta) []*dto.ClaudeRespon
 	if stopReason == "" {
 		stopReason = "end_turn"
 	}
-	usage := clientVisibleClaudeStreamUsage(state, nil)
+	usage := buildClaudeUsageFromOpenAIUsage(state.Usage)
 	if usage == nil {
 		usage = &dto.ClaudeUsage{
 			InputTokens: info.GetEstimatePromptTokens(),

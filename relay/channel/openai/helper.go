@@ -9,7 +9,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
@@ -74,31 +73,26 @@ func hasOpenAIStreamOutput(data string) bool {
 	return false
 }
 
-// 辅助函数
-func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
+// HandleStreamFormat sends a parsed Chat delta. Native Chat can keep the
+// original wire payload, including provider extensions not in the DTO.
+func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, chunk *dto.ChatCompletionsStreamResponse, raw string) error {
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
 		info.SendResponseCount++
-		return sendStreamData(c, info, data, forceFormat, thinkToContent)
-	case types.RelayFormatClaude:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			return err
+		if raw != "" && !info.ChannelSetting.ForceFormat && !info.ChannelSetting.ThinkingToContent {
+			return helper.StringData(c, raw)
 		}
-		return handleClaudeFormat(c, &streamResponse, info)
+		return sendStreamData(c, info, chunk)
+	case types.RelayFormatClaude:
+		return handleClaudeFormat(c, chunk, info)
 	case types.RelayFormatGemini:
-		// The stateful relaykit path owns its chunk counter so multi-hop and
-		// direct conversions observe the same stream state semantics.
-		return handleGeminiFormat(c, data, info)
+		return handleGeminiFormat(c, chunk, info)
 	}
 	return nil
 }
 
 func handleClaudeFormat(c *gin.Context, streamResponse *dto.ChatCompletionsStreamResponse, info *relaycommon.RelayInfo) error {
 	info.SendResponseCount++
-	if streamResponse.Usage != nil {
-		info.EnsureClaudeConvertInfo().Usage = streamResponse.Usage
-	}
 	result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, streamResponse)
 	if err != nil {
 		return err
@@ -108,23 +102,19 @@ func handleClaudeFormat(c *gin.Context, streamResponse *dto.ChatCompletionsStrea
 		return fmt.Errorf("expected Claude stream responses, got %T", result.Value)
 	}
 	for _, resp := range claudeResponses {
-		helper.ClaudeData(c, *resp)
+		if err := helper.ClaudeData(c, *resp); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func handleGeminiFormat(c *gin.Context, data string, info *relaycommon.RelayInfo) error {
-	var streamResponse dto.ChatCompletionsStreamResponse
-	if err := common.Unmarshal(common.StringToByteSlice(data), &streamResponse); err != nil {
-		logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
-		return err
-	}
-
-	state, err := chatToGeminiStreamState(info, &streamResponse)
+func handleGeminiFormat(c *gin.Context, streamResponse *dto.ChatCompletionsStreamResponse, info *relaycommon.RelayInfo) error {
+	state, err := chatToGeminiStreamState(info, streamResponse)
 	if err != nil {
 		return err
 	}
-	results, err := service.ConvertStreamResponseChunk(c, info, state, &streamResponse)
+	results, err := service.ConvertStreamResponseChunk(c, info, state, streamResponse)
 	if err != nil {
 		return err
 	}
@@ -192,67 +182,36 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 	return nil
 }
 
-func processTokenData(info *relaycommon.RelayInfo, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
-	switch info.RelayMode {
-	case relayconstant.RelayModeChatCompletions:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			return err
-		}
-		info.ObserveResponseModel(streamResponse.Model)
-		return ProcessStreamResponse(streamResponse, responseTextBuilder, toolCount)
-	case relayconstant.RelayModeCompletions:
-		var streamResponse dto.CompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			return err
-		}
-		processCompletionsStreamResponse(streamResponse, responseTextBuilder)
-	}
-	return nil
-}
-
-func processCompletionsStreamResponse(streamResponse dto.CompletionsStreamResponse, responseTextBuilder *strings.Builder) {
-	for _, choice := range streamResponse.Choices {
-		responseTextBuilder.WriteString(choice.Text)
-	}
-}
-
 // HandleFinalResponse closes a stream with a generated usage or stop chunk.
 // All upstream deltas have already been sent by HandleStreamFormat.
-func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, final *dto.ChatCompletionsStreamResponse, containStreamUsage bool) {
+func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, final *dto.ChatCompletionsStreamResponse, containStreamUsage bool) error {
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
 		if info.ShouldIncludeUsage && !containStreamUsage {
-			_ = helper.ObjectData(c, final)
+			if err := helper.ObjectData(c, final); err != nil {
+				return err
+			}
 		}
-		helper.Done(c)
-
+		return helper.StringData(c, "[DONE]")
 	case types.RelayFormatClaude:
-		// A finish_reason without usage leaves the terminal events pending.
 		if info.EnsureClaudeConvertInfo().Done || info.SendResponseCount == 0 {
-			return
+			return nil
 		}
-		if err := handleClaudeFormat(c, final, info); err != nil {
-			common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
-		}
-
+		return handleClaudeFormat(c, final, info)
 	case types.RelayFormatGemini:
 		if info.ChatToGeminiStreamState == nil {
-			return
+			return nil
 		}
 		state, err := chatToGeminiStreamState(info, final)
 		if err != nil {
-			common.SysLog(common.LogText("error creating Gemini stream state: %s", err.Error()))
-			return
+			return err
 		}
 		state.SetUsage(final.Usage)
 		results, err := service.FinalizeStreamResponse(c, info, state)
 		if err != nil {
-			common.SysLog(common.LogText("error finalizing Gemini stream response: %s", err.Error()))
-			return
+			return err
 		}
-		if err := sendGeminiStreamResults(c, results); err != nil {
-			common.SysLog(common.LogText("error sending finalized Gemini stream response: %s", err.Error()))
-		}
+		return sendGeminiStreamResults(c, results)
 	}
+	return nil
 }

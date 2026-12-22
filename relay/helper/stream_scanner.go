@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -27,13 +28,8 @@ const (
 	InitialScannerBufferSize    = 64 << 10  // 64KB (64*1024)
 	DefaultMaxScannerBufferSize = 128 << 20 // 64MB (64*1024*1024) default SSE buffer size
 	DefaultPingInterval         = 10 * time.Second
-	// streamWriteTimeout bounds a write blocked on a client that stopped
-	// reading so the unconditional wg.Wait() in cleanup can always finish.
-	// Without it, a connected client with a full TCP buffer (no server
-	// WriteTimeout) could hang the handler forever. StreamWriteBudget adds the
-	// time a client reading at streamMinClientRate needs for the data.
-	streamWriteTimeout  = 30 * time.Second
-	streamMinClientRate = 8 << 10 // bytes per second
+	streamWriteTimeout          = 30 * time.Second // bounds writes blocked by a client that stopped reading
+	streamMinClientRate         = 8 << 10          // bytes per second
 	// maxNonEventText bounds what is kept of upstream text sent outside SSE
 	// events in a stream that carries none.
 	maxNonEventText = 2 << 10
@@ -76,6 +72,21 @@ func copyCodexSSEHeaders(c *gin.Context, resp *http.Response) {
 	}
 }
 
+// streamActivityReader tracks upstream body progress even when a read has not
+// completed an SSE line yet.
+type streamActivityReader struct {
+	io.Reader
+	lastRead *atomic.Int64
+}
+
+func (r streamActivityReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
 // StreamWriteBudget gives the writes of one stream a deadline of
 // streamWriteTimeout past the time a client reading at streamMinClientRate
 // needs for everything written so far. A fixed deadline per write cut slow
@@ -98,11 +109,14 @@ func (b *StreamWriteBudget) Deadline(now time.Time, n int) time.Time {
 }
 
 // streamResponseWriter sets the connection write deadline from its budget
-// before every write. Writers that don't support deadlines (e.g. httptest
-// recorders) are silently ignored.
+// before every write and clears it after a flush. Writers that don't support
+// deadlines (e.g. httptest recorders) are silently ignored.
 type streamResponseWriter struct {
 	gin.ResponseWriter
-	budget StreamWriteBudget
+	budget    StreamWriteBudget
+	flushMu   sync.Mutex
+	flushErr  error
+	flushDone bool
 }
 
 func (w *streamResponseWriter) Write(p []byte) (int, error) {
@@ -113,6 +127,53 @@ func (w *streamResponseWriter) Write(p []byte) (int, error) {
 func (w *streamResponseWriter) WriteString(s string) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(w.budget.Deadline(time.Now(), len(s)))
 	return w.ResponseWriter.WriteString(s)
+}
+
+func (w *streamResponseWriter) Flush() {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	w.flushErr = w.flush()
+	w.flushDone = true
+}
+
+func (w *streamResponseWriter) FlushError() error {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	w.flushErr = w.flush()
+	w.flushDone = true
+	return w.flushErr
+}
+
+func (w *streamResponseWriter) LastFlushError() error {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	if !w.flushDone {
+		return nil
+	}
+	w.flushDone = false
+	return w.flushErr
+}
+
+func (w *streamResponseWriter) flush() error {
+	controller := http.NewResponseController(w.ResponseWriter)
+	defer controller.SetWriteDeadline(time.Time{})
+
+	// Gin's writer discards FlushError from the HTTP/2 writer it wraps. Find
+	// the nearest error-aware writer first, then flush through it only once.
+	var writer http.ResponseWriter = w.ResponseWriter
+	for writer != nil {
+		if flusher, ok := writer.(interface{ FlushError() error }); ok {
+			w.ResponseWriter.WriteHeaderNow()
+			return flusher.FlushError()
+		}
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		writer = unwrapper.Unwrap()
+	}
+	w.ResponseWriter.Flush()
+	return nil
 }
 
 // Unwrap lets http.ResponseController reach the connection.
@@ -168,10 +229,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
 
+	var upstreamLastRead atomic.Int64
+	upstreamLastRead.Store(time.Now().UnixNano())
 	var (
 		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
-		scanner     = NewStreamScanner(resp.Body)
-		ticker      = time.NewTicker(streamingTimeout)
+		scanner     = NewStreamScanner(streamActivityReader{Reader: resp.Body, lastRead: &upstreamLastRead})
+		timer       = time.NewTimer(streamingTimeout)
 		pingTicker  *time.Ticker
 		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
 		wg          sync.WaitGroup // 用于等待所有 goroutine 退出
@@ -210,7 +273,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				_ = resp.Body.Close()
 			}
 
-			ticker.Stop()
+			timer.Stop()
 			if pingTicker != nil {
 				pingTicker.Stop()
 			}
@@ -258,6 +321,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					if err != nil {
 						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
+						stop()
 						return
 					}
 					logger.LogDebug(c, "ping data sent")
@@ -266,7 +330,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				case <-stopChan:
 					return
 				case <-c.Request.Context().Done():
-					// 监听客户端断开连接
 					return
 				case <-pingTimeout.C:
 					logger.LogError(c, common.LogText("ping goroutine max duration reached"))
@@ -326,7 +389,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			default:
 			}
 
-			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
@@ -388,16 +450,25 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	})
 
-	// 主循环等待完成或超时
-	select {
-	case <-ticker.C:
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
-	case <-stopChan:
-		// EndReason already set by the goroutine that triggered stopChan
-	case <-c.Request.Context().Done():
-		// 客户端断开：立即 cleanup 关闭上游 resp.Body，解除 scanner 阻塞并让上游停止生成，
-		// 避免为已放弃的请求继续消费上游 token。
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+	// The timeout measures upstream byte inactivity, including partial SSE lines.
+streamLoop:
+	for {
+		select {
+		case <-timer.C:
+			lastRead := time.Unix(0, upstreamLastRead.Load())
+			if remaining := streamingTimeout - time.Since(lastRead); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+			break streamLoop
+		case <-stopChan:
+			// EndReason already set by the goroutine that triggered stopChan.
+			break streamLoop
+		case <-c.Request.Context().Done():
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+			break streamLoop
+		}
 	}
 
 	cleanup()

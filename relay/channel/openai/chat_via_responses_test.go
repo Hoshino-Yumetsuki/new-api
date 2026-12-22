@@ -1,14 +1,17 @@
 package openai
 
 import (
+	"bufio"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
@@ -90,6 +93,100 @@ func TestOaiResponsesToChatStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 	)
 }
 
+func TestOaiResponsesToClaudeStreamHandlerKeepsHTTP2StreamAliveDuringUpstreamIdle(t *testing.T) {
+	previousStreamTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousStreamTimeout })
+
+	upstream, upstreamWriter := io.Pipe()
+	t.Cleanup(func() {
+		_ = upstream.Close()
+		_ = upstreamWriter.Close()
+	})
+	handled := make(chan *types.NewAPIError, 1)
+	gateway := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		c.Request = r
+		c.Writer = &shortWriteDeadlineResponseWriter{ResponseWriter: c.Writer, timeout: 50 * time.Millisecond}
+		c.Set(common.RequestIdKey, "idle-responses")
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+			IsStream:           true,
+			RelayFormat:        types.RelayFormatClaude,
+			ShouldIncludeUsage: true,
+			DisablePing:        true,
+		}
+		_, apiErr := OaiResponsesToChatStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       upstream,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		})
+		handled <- apiErr
+	}))
+	gateway.EnableHTTP2 = true
+	gateway.StartTLS()
+	t.Cleanup(gateway.Close)
+
+	firstWritten := make(chan error, 1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_, err := io.WriteString(upstreamWriter, `data: {"type":"response.output_text.delta","output_index":0,"delta":"hello"}`+"\n\n")
+		firstWritten <- err
+	}()
+	client := gateway.Client()
+	client.Timeout = 3 * time.Second
+	resp, err := client.Get(gateway.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, 2, resp.ProtoMajor)
+
+	reader := bufio.NewReader(resp.Body)
+	var received strings.Builder
+	for !strings.Contains(received.String(), `"text":"hello"`) || !strings.HasSuffix(received.String(), "\n\n") {
+		line, readErr := reader.ReadString('\n')
+		require.NoError(t, readErr, "the first converted event must reach the connected client")
+		received.WriteString(line)
+	}
+	require.NoError(t, <-firstWritten)
+	time.Sleep(150 * time.Millisecond)
+	_, err = io.WriteString(upstreamWriter, `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}`+"\n\n")
+	require.NoError(t, err)
+	remaining, err := io.ReadAll(reader)
+	require.NoError(t, err, "an idle HTTP/2 stream must remain writable after a successful flush")
+	received.Write(remaining)
+
+	assert.Contains(t, received.String(), "event: message_delta\n")
+	assert.Contains(t, received.String(), `"input_tokens":2`)
+	assert.Contains(t, received.String(), `"output_tokens":1`)
+	assert.Contains(t, received.String(), "event: message_stop\n")
+	select {
+	case apiErr := <-handled:
+		assert.Nil(t, apiErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Responses stream handler did not finish after its terminal event")
+	}
+}
+
+type shortWriteDeadlineResponseWriter struct {
+	gin.ResponseWriter
+	timeout time.Duration
+}
+
+func (w *shortWriteDeadlineResponseWriter) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		deadline = time.Now().Add(w.timeout)
+	}
+	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline)
+}
+
+func (w *shortWriteDeadlineResponseWriter) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *shortWriteDeadlineResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func TestOaiResponsesToChatStreamHandlerConvertsClaudeSSETerminalsAndUsage(t *testing.T) {
 	oldMode := gin.Mode()
 	gin.SetMode(gin.TestMode)
@@ -142,6 +239,82 @@ func TestOaiResponsesToChatStreamHandlerConvertsClaudeSSETerminalsAndUsage(t *te
 		"event: message_delta\n",
 		"event: message_stop\n",
 	)
+}
+
+func TestConvertedResponsesFailures(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+	const timeout = `{"error":{"message":"upstream timeout","type":"upstream_error"},"status_code":524}`
+	const delta = `data: {"type":"response.output_text.delta","delta":"partial summary"}` + "\n\n"
+	const failed = `data: {"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","message":"timeout"},"usage":{"input_tokens":42,"output_tokens":9}}}` + "\n\n"
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"gateway error", ": ping\n\ndata: " + timeout + "\n\n", 524},
+		{"failed response", failed, 502},
+		{"truncated after metadata", `data: {"type":"response.created","response":{"id":"resp_1"}}` + "\n\n", 502},
+		{"missing response", `data: {"type":"response.completed"}` + "\n\n", 502},
+		{"no assistant output", `data: {"type":"response.completed","response":{"status":"completed","output":[]}}` + "\n\n", 502},
+		{"malformed event", "data: {bad\n\n", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, stream := range []bool{true, false} {
+				c, w, resp, info := newResponsesChatTestContext(t, tc.body, stream)
+				info.RelayFormat = types.RelayFormatClaude
+				got, apiErr := OaiResponsesToChatHandler(c, info, resp)
+				require.NotNil(t, apiErr)
+				assert.Nil(t, got)
+				assert.Equal(t, tc.status, apiErr.StatusCode)
+				assert.NotContains(t, w.Body.String(), "message_stop")
+				assert.NotContains(t, w.Body.String(), `"stop_reason":"end_turn"`)
+				if stream && w.Body.Len() > 0 {
+					assert.True(t, types.IsSkipRetryError(apiErr))
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, tail string
+		status     int
+	}{
+		{"EOF after output", "", 502},
+		{"sentinel after output", "data: [DONE]\n\n", 502},
+		{"timeout after output", "data: " + timeout + "\n\n", 524},
+		{"failure with usage", failed, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, resp, info := newResponsesChatTestContext(t, delta+tc.tail, true)
+			info.RelayFormat = types.RelayFormatClaude
+			info.SetEstimatePromptTokens(413000)
+			got, apiErr := OaiResponsesToChatHandler(c, info, resp)
+			require.Nil(t, apiErr, "never retry a partial summary")
+			require.NotNil(t, got)
+			if tc.tail == failed {
+				assert.Equal(t, 51, got.TotalTokens)
+			} else {
+				assert.Equal(t, 413000, got.PromptTokens)
+				assert.Positive(t, got.CompletionTokens)
+			}
+			assert.Equal(t, tc.status, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
+			requireOrderedSubstrings(t, w.Body.String(), "partial summary", "event: error\n")
+			assert.NotContains(t, w.Body.String(), "event: message_stop")
+		})
+	}
+	t.Run("sentinel alone is not completion", func(t *testing.T) {
+		c, w, resp, info := newResponsesChatTestContext(t, "data: [DONE]\n\n", true)
+		info.RelayFormat = types.RelayFormatClaude
+		info.SetEstimatePromptTokens(42)
+		got, apiErr := OaiResponsesToChatHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, got)
+		assert.Equal(t, 42, got.PromptTokens)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, w.Body.String(), "event: error\n")
+		assert.NotContains(t, w.Body.String(), "message_stop")
+	})
 }
 
 func TestOaiResponsesToChatBufferedStreamHandlerReturnsJSONFromSSE(t *testing.T) {

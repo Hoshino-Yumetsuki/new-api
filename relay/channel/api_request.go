@@ -49,6 +49,23 @@ func ApplyUpstreamBodyMetadata(req *http.Request, body io.Reader) {
 	}
 }
 
+// A converted /v1/messages request keeps its inbound relay mode. Negotiate
+// SSE for the protocol we actually send, including on a second Chat hop.
+func isOpenAITextStream(info *common.RelayInfo) bool {
+	if !info.IsStream {
+		return false
+	}
+	switch info.GetFinalRequestRelayFormat() {
+	case types.RelayFormatOpenAIResponses:
+		return true
+	case types.RelayFormatOpenAI:
+		return info.RelayMode == constant.RelayModeChatCompletions || info.RelayFormat != types.RelayFormatOpenAI
+	case "":
+		return info.RelayMode == constant.RelayModeChatCompletions || info.RelayMode == constant.RelayModeResponses
+	}
+	return false
+}
+
 func SetupApiRequestHeader(info *common.RelayInfo, c *gin.Context, req *http.Header) {
 	if info.RelayMode == constant.RelayModeAudioTranscription || info.RelayMode == constant.RelayModeAudioTranslation {
 		// multipart/form-data
@@ -56,13 +73,15 @@ func SetupApiRequestHeader(info *common.RelayInfo, c *gin.Context, req *http.Hea
 		// websocket
 	} else {
 		req.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-		req.Set("Accept", c.Request.Header.Get("Accept"))
-		if info.IsStream && c.Request.Header.Get("Accept") == "" {
-			req.Set("Accept", "text/event-stream")
+		accept := c.Request.Header.Get("Accept")
+		textStream := isOpenAITextStream(info)
+		if textStream || (info.IsStream && accept == "") {
+			accept = "text/event-stream"
 		}
+		req.Set("Accept", accept)
 		// Avoid upstream compressors batching small SSE deltas. Explicit
 		// channel header overrides are applied after these defaults.
-		if info.IsStream && (info.RelayMode == constant.RelayModeChatCompletions || info.RelayMode == constant.RelayModeResponses) && req.Get("Accept-Encoding") == "" {
+		if textStream && req.Get("Accept-Encoding") == "" {
 			req.Set("Accept-Encoding", "identity")
 		}
 	}
@@ -245,7 +264,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 	if passAll || len(passthroughRegex) > 0 {
 		for name := range c.Request.Header {
-			if shouldSkipPassthroughHeader(name) {
+			if shouldSkipPassthroughHeader(name) || (strings.EqualFold(name, "Accept") && isOpenAITextStream(info)) {
 				continue
 			}
 			if !passAll {

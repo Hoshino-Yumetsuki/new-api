@@ -5,11 +5,10 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
-
-const responsesEventOutputTextDone = "response.output_text.done"
 
 type ResponsesToClaudeStreamState struct {
 	ID    string
@@ -21,33 +20,30 @@ type ResponsesToClaudeStreamState struct {
 	sawToolCall      bool
 	nextBlockIndex   int
 	blocks           []*responsesClaudeStreamBlock
-	byOutputIndex    map[int]*responsesClaudeStreamBlock
-	byItemID         map[string]*responsesClaudeStreamBlock
-	lastByKind       map[string]*responsesClaudeStreamBlock
+	items            responsesStreamItems
+	itemBlocks       map[*responsesStreamItem]map[int]*responsesClaudeStreamBlock
 	usageText        strings.Builder
 }
 
 type responsesClaudeStreamBlock struct {
-	Index               int
-	Kind                string
-	ItemID              string
-	CallID              string
-	Name                string
-	Started             bool
-	Stopped             bool
-	Value               strings.Builder
-	SentBytes           int
-	AnnotationCount     int
-	NeedsReasoningBreak bool
+	Index           int
+	Kind            string
+	ItemID          string
+	CallID          string
+	Name            string
+	Custom          bool
+	Started         bool
+	Stopped         bool
+	Value           strings.Builder
+	SentBytes       int
+	AnnotationCount int
 }
 
 func NewResponsesToClaudeStreamState(id string, model string) *ResponsesToClaudeStreamState {
 	return &ResponsesToClaudeStreamState{
-		ID:            strings.TrimSpace(id),
-		Model:         strings.TrimSpace(model),
-		byOutputIndex: make(map[int]*responsesClaudeStreamBlock),
-		byItemID:      make(map[string]*responsesClaudeStreamBlock),
-		lastByKind:    make(map[string]*responsesClaudeStreamBlock),
+		ID:         strings.TrimSpace(id),
+		Model:      strings.TrimSpace(model),
+		itemBlocks: make(map[*responsesStreamItem]map[int]*responsesClaudeStreamBlock),
 	}
 }
 
@@ -91,92 +87,58 @@ func (s *ResponsesToClaudeStreamState) ConvertChunk(event *dto.ResponsesStreamRe
 	switch event.Type {
 	case responsesEventCreated:
 		return s.ensureMessageStart(estimatedInputTokens), s.Usage, nil
-	case responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta:
-		block, err := s.ensureBlock(event, "thinking")
-		if err != nil {
-			return nil, s.Usage, err
+	case responsesEventOutputItemAdded, responsesEventOutputItemDone:
+		responses := s.applyOutputItem(event, estimatedInputTokens, event.Type == responsesEventOutputItemDone)
+		return responses, s.Usage, nil
+	case responsesEventFunctionArgsDelta, responsesEventCustomToolInputDelta, responsesEventFunctionArgsDone, responsesEventCustomToolInputDone:
+		item := s.items.ensureItem(event, "tool_use")
+		block := s.ensureBlock(item, "tool_use", 0)
+		block.ItemID = item.ID
+		if event.Type == responsesEventCustomToolInputDelta || event.Type == responsesEventCustomToolInputDone {
+			block.Custom = true
 		}
 		delta := event.Delta
-		if block.NeedsReasoningBreak && delta != "" {
-			delta = separatedResponsesDelta(delta)
-			block.NeedsReasoningBreak = false
+		snapshot := event.Type == responsesEventFunctionArgsDone || event.Type == responsesEventCustomToolInputDone
+		if snapshot {
+			if input := responsesToolInputDone(event); input != nil {
+				delta = *input
+			}
 		}
-		return s.appendDelta(block, delta, estimatedInputTokens), s.Usage, nil
-	case responsesEventReasoningSummaryDone, responsesEventReasoningTextDone:
-		block, err := s.ensureBlock(event, "thinking")
-		if err != nil {
-			return nil, s.Usage, err
-		}
-		var responses []*dto.ClaudeResponse
-		if event.Text != nil {
-			responses = append(responses, s.mergeFinalValue(block, *event.Text, estimatedInputTokens)...)
-		}
-		if block.Value.Len() > 0 {
-			block.NeedsReasoningBreak = true
-		}
-		return responses, s.Usage, nil
-	case responsesEventOutputTextDelta:
-		block, err := s.ensureBlock(event, "text")
-		if err != nil {
-			return nil, s.Usage, err
-		}
-		return s.appendDelta(block, event.Delta, estimatedInputTokens), s.Usage, nil
-	case responsesEventOutputTextDone:
-		block, err := s.ensureBlock(event, "text")
-		if err != nil {
-			return nil, s.Usage, err
-		}
-		if event.Text == nil {
-			return nil, s.Usage, nil
-		}
-		return s.mergeFinalValue(block, *event.Text, estimatedInputTokens), s.Usage, nil
-	case responsesEventOutputTextAnnotationAdded:
-		block, err := s.ensureBlock(event, "text")
-		if err != nil {
-			return nil, s.Usage, err
-		}
-		var annotation any
-		if err := kitutil.Unmarshal(event.Annotation, &annotation); err != nil {
-			return nil, s.Usage, fmt.Errorf("invalid Responses stream annotation: %w", err)
-		}
-		return s.appendAnnotations(block, []any{annotation}, estimatedInputTokens, false), s.Usage, nil
-	case responsesEventOutputItemAdded, responsesEventOutputItemDone:
-		responses, err := s.applyOutputItem(event, estimatedInputTokens, event.Type == responsesEventOutputItemDone)
-		return responses, s.Usage, err
-	case responsesEventFunctionArgsDelta, responsesEventCustomToolInputDelta:
-		block, err := s.ensureBlock(event, "tool_use")
-		if err != nil {
-			return nil, s.Usage, err
-		}
-		return s.appendDelta(block, event.Delta, estimatedInputTokens), s.Usage, nil
-	case responsesEventFunctionArgsDone, responsesEventCustomToolInputDone:
-		block, err := s.ensureBlock(event, "tool_use")
-		if err != nil {
-			return nil, s.Usage, err
-		}
-		if event.Arguments == nil {
-			return nil, s.Usage, nil
-		}
-		return s.mergeFinalValue(block, *event.Arguments, estimatedInputTokens), s.Usage, nil
+		return s.updateTool(block, delta, snapshot, estimatedInputTokens), s.Usage, nil
 	case responsesEventCompleted, responsesEventDone, responsesEventIncomplete:
-		responses, err := s.finish(event.Response, estimatedInputTokens)
-		return responses, s.Usage, err
+		response := event.Response
+		if event.Type == responsesEventIncomplete {
+			response = ensureIncompleteResponse(response)
+		}
+		return s.finish(response, estimatedInputTokens), s.Usage, nil
 	case responsesEventFailed, responsesEventError:
 		message := strings.TrimSpace(event.Message)
 		if message == "" {
 			message = event.Type
 		}
 		return nil, s.Usage, fmt.Errorf("responses stream error: %s", message)
-	default:
+	}
+	kind, index, text, snapshot := responsesEventTextPart(event)
+	if kind == "" {
 		return nil, s.Usage, nil
 	}
+	item := s.items.ensureItem(event, kind)
+	if event.Type == responsesEventOutputTextAnnotationAdded {
+		var annotation any
+		if err := kitutil.Unmarshal(event.Annotation, &annotation); err != nil {
+			return nil, s.Usage, fmt.Errorf("invalid Responses stream annotation: %w", err)
+		}
+		block := s.ensureBlock(item, "text", index)
+		return s.appendAnnotations(block, []any{annotation}, estimatedInputTokens, false), s.Usage, nil
+	}
+	return s.updateText(item, index, text, snapshot, estimatedInputTokens), s.Usage, nil
 }
 
 func (s *ResponsesToClaudeStreamState) Finalize(estimatedInputTokens int) ([]*dto.ClaudeResponse, error) {
 	if s == nil || s.done {
 		return nil, nil
 	}
-	return s.finish(nil, estimatedInputTokens)
+	return s.finish(nil, estimatedInputTokens), nil
 }
 
 func (s *ResponsesToClaudeStreamState) applyResponseMetadata(response *dto.OpenAIResponsesResponse) {
@@ -216,66 +178,59 @@ func (s *ResponsesToClaudeStreamState) ensureMessageStart(estimatedInputTokens i
 	return []*dto.ClaudeResponse{{Type: "message_start", Message: message}}
 }
 
-func (s *ResponsesToClaudeStreamState) ensureBlock(event *dto.ResponsesStreamResponse, kind string) (*responsesClaudeStreamBlock, error) {
-	block := s.findBlock(event)
-	if block == nil {
-		if last := s.lastByKind[kind]; last != nil && !last.Stopped && event.OutputIndex == nil && responseStreamEventItemID(event) == "" {
-			block = last
-		}
+func (s *ResponsesToClaudeStreamState) ensureBlock(item *responsesStreamItem, kind string, index int) *responsesClaudeStreamBlock {
+	blocks := s.itemBlocks[item]
+	if blocks == nil {
+		blocks = make(map[int]*responsesClaudeStreamBlock)
+		s.itemBlocks[item] = blocks
 	}
+	block := blocks[index]
 	if block == nil {
-		block = &responsesClaudeStreamBlock{Index: s.nextBlockIndex, Kind: kind}
-		s.nextBlockIndex++
+		block = &responsesClaudeStreamBlock{Kind: kind}
+		blocks[index] = block
 		s.blocks = append(s.blocks, block)
 	}
-	if block.Kind == "" {
-		block.Kind = kind
-	}
-	if block.Kind != kind {
-		return nil, fmt.Errorf("Responses output item changed from %s to %s", block.Kind, kind)
-	}
-	s.applyBlockMetadata(block, event)
-	s.lastByKind[kind] = block
-	return block, nil
+	return block
 }
 
-func (s *ResponsesToClaudeStreamState) findBlock(event *dto.ResponsesStreamResponse) *responsesClaudeStreamBlock {
-	if event == nil {
+func (s *ResponsesToClaudeStreamState) updateText(item *responsesStreamItem, index int, text string, snapshot bool, estimatedInputTokens int) []*dto.ClaudeResponse {
+	if text == "" {
 		return nil
 	}
-	if event.OutputIndex != nil {
-		if block := s.byOutputIndex[*event.OutputIndex]; block != nil {
-			return block
-		}
+	kind := "text"
+	blockIndex := index
+	if item.Type == responsesOutputTypeReasoning {
+		kind = "thinking"
+		blockIndex = 0
 	}
-	if itemID := responseStreamEventItemID(event); itemID != "" {
-		return s.byItemID[itemID]
+	block := s.ensureBlock(item, kind, blockIndex)
+	if block.Stopped {
+		return nil
 	}
-	return nil
+	part := item.Parts.part(index)
+	delta := part.append(text, snapshot)
+	if delta == "" {
+		return nil
+	}
+	if kind == "thinking" {
+		delta = item.reasoningDelta(part, delta)
+	}
+	block.Value.WriteString(delta)
+	return s.flushBlock(block, estimatedInputTokens)
 }
 
-func (s *ResponsesToClaudeStreamState) applyBlockMetadata(block *responsesClaudeStreamBlock, event *dto.ResponsesStreamResponse) {
-	if block == nil || event == nil {
-		return
+func (s *ResponsesToClaudeStreamState) updateTool(block *responsesClaudeStreamBlock, input string, snapshot bool, estimatedInputTokens int) []*dto.ClaudeResponse {
+	if block.Stopped {
+		return nil
 	}
-	if event.OutputIndex != nil {
-		s.byOutputIndex[*event.OutputIndex] = block
+	if snapshot {
+		if suffix, ok := strings.CutPrefix(input, block.Value.String()); ok {
+			block.Value.WriteString(suffix)
+		}
+	} else {
+		block.Value.WriteString(input)
 	}
-	if itemID := responseStreamEventItemID(event); itemID != "" {
-		block.ItemID = itemID
-		s.byItemID[itemID] = block
-	}
-	if event.Item == nil {
-		return
-	}
-	if callID := strings.TrimSpace(event.Item.CallId); callID != "" {
-		block.CallID = callID
-	} else if block.CallID == "" {
-		block.CallID = strings.TrimSpace(event.Item.ID)
-	}
-	if name := strings.TrimSpace(event.Item.Name); name != "" {
-		block.Name = name
-	}
+	return s.flushBlock(block, estimatedInputTokens)
 }
 
 func (s *ResponsesToClaudeStreamState) startBlock(block *responsesClaudeStreamBlock, estimatedInputTokens int) []*dto.ClaudeResponse {
@@ -289,44 +244,28 @@ func (s *ResponsesToClaudeStreamState) startBlock(block *responsesClaudeStreamBl
 	case "thinking":
 		content = dto.ClaudeMediaMessage{Type: "thinking", Thinking: kitutil.GetPointer("")}
 	case "tool_use":
-		if block.Name == "" {
+		// An added item can carry only its item ID. Wait for the actual
+		// call ID before exposing an immutable tool_use ID to the client.
+		if block.Name == "" || block.CallID == "" {
 			return nil
 		}
-		callID := block.CallID
-		if callID == "" {
-			callID = block.ItemID
-		}
-		content = dto.ClaudeMediaMessage{Type: "tool_use", Id: callID, Name: block.Name, Input: map[string]any{}}
+		content = dto.ClaudeMediaMessage{Type: "tool_use", Id: block.CallID, Name: block.Name, Input: map[string]any{}}
 		s.sawToolCall = true
+		s.usageText.WriteString(block.Name)
 	default:
 		return nil
 	}
-	block.Started = true
 	responses := s.ensureMessageStart(estimatedInputTokens)
+	block.Started = true
+	block.Index = s.nextBlockIndex
+	s.nextBlockIndex++
 	index := block.Index
 	responses = append(responses, &dto.ClaudeResponse{Type: "content_block_start", Index: &index, ContentBlock: &content})
+	if block.Custom {
+		prefix := `{"` + convmeta.CustomToolInputArgument + `":"`
+		responses = append(responses, claudeToolInputDelta(index, prefix))
+	}
 	return responses
-}
-
-func (s *ResponsesToClaudeStreamState) appendDelta(block *responsesClaudeStreamBlock, delta string, estimatedInputTokens int) []*dto.ClaudeResponse {
-	if block == nil || block.Stopped || delta == "" {
-		return nil
-	}
-	block.Value.WriteString(delta)
-	return s.flushBlock(block, estimatedInputTokens)
-}
-
-func (s *ResponsesToClaudeStreamState) mergeFinalValue(block *responsesClaudeStreamBlock, finalValue string, estimatedInputTokens int) []*dto.ClaudeResponse {
-	if block == nil || block.Stopped {
-		return nil
-	}
-	current := block.Value.String()
-	if current == "" {
-		block.Value.WriteString(finalValue)
-	} else if strings.HasPrefix(finalValue, current) {
-		block.Value.WriteString(finalValue[len(current):])
-	}
-	return s.flushBlock(block, estimatedInputTokens)
 }
 
 func (s *ResponsesToClaudeStreamState) flushBlock(block *responsesClaudeStreamBlock, estimatedInputTokens int) []*dto.ClaudeResponse {
@@ -354,73 +293,78 @@ func (s *ResponsesToClaudeStreamState) flushBlock(block *responsesClaudeStreamBl
 		media.Type = "thinking_delta"
 		media.Thinking = &delta
 	case "tool_use":
-		media.Type = "input_json_delta"
-		media.PartialJson = &delta
+		if block.Custom {
+			quoted, _ := kitutil.Marshal(delta)
+			delta = string(quoted[1 : len(quoted)-1])
+		}
+		return append(responses, claudeToolInputDelta(index, delta))
 	}
 	responses = append(responses, &dto.ClaudeResponse{Type: "content_block_delta", Index: &index, Delta: media})
 	return responses
 }
 
+func claudeToolInputDelta(index int, delta string) *dto.ClaudeResponse {
+	return &dto.ClaudeResponse{Type: "content_block_delta", Index: &index, Delta: &dto.ClaudeMediaMessage{Type: "input_json_delta", PartialJson: &delta}}
+}
+
 func (s *ResponsesToClaudeStreamState) stopBlock(block *responsesClaudeStreamBlock, estimatedInputTokens int) []*dto.ClaudeResponse {
-	if block == nil || block.Stopped {
+	if block == nil || block.Stopped || !block.Started {
 		return nil
 	}
 	responses := s.flushBlock(block, estimatedInputTokens)
-	responses = append(responses, s.startBlock(block, estimatedInputTokens)...)
-	if !block.Started {
-		return responses
-	}
 	block.Stopped = true
 	index := block.Index
+	if block.Custom {
+		responses = append(responses, claudeToolInputDelta(index, `"}`))
+	}
 	return append(responses, &dto.ClaudeResponse{Type: "content_block_stop", Index: &index})
 }
 
-func (s *ResponsesToClaudeStreamState) applyOutputItem(event *dto.ResponsesStreamResponse, estimatedInputTokens int, stop bool) ([]*dto.ClaudeResponse, error) {
-	if event == nil || event.Item == nil {
-		return nil, nil
-	}
-	item := event.Item
-	var kind string
-	switch item.Type {
-	case responsesOutputTypeReasoning:
-		kind = "thinking"
-	case responsesOutputTypeMessage:
-		if item.Role != "" && item.Role != "assistant" {
-			return nil, nil
-		}
-		kind = "text"
-	case responsesOutputTypeFunctionCall, responsesOutputTypeCustomToolCall:
-		kind = "tool_use"
-	default:
-		return nil, nil
-	}
-	block, err := s.ensureBlock(event, kind)
-	if err != nil {
-		return nil, err
+func (s *ResponsesToClaudeStreamState) applyOutputItem(event *dto.ResponsesStreamResponse, estimatedInputTokens int, stop bool) []*dto.ClaudeResponse {
+	out := event.Item
+	if out == nil {
+		return nil
 	}
 	var responses []*dto.ClaudeResponse
-	switch kind {
-	case "thinking":
-		responses = append(responses, s.mergeFinalValue(block, reasoningOutputText(item), estimatedInputTokens)...)
-	case "text":
-		var text strings.Builder
-		var annotations []any
-		for _, content := range item.Content {
-			if content.Type != "output_text" {
+	switch {
+	case isResponsesToolOutputType(out.Type):
+		item := s.items.ensureItem(event, "tool_use")
+		block := s.ensureBlock(item, "tool_use", 0)
+		block.ItemID = item.ID
+		if id := strings.TrimSpace(out.CallId); id != "" {
+			block.CallID = id
+		}
+		if name := strings.TrimSpace(out.Name); name != "" {
+			block.Name = name
+		}
+		block.Custom = out.Type == responsesOutputTypeCustomToolCall
+		input := responsesToolInput(out)
+		responses = s.updateTool(block, input, true, estimatedInputTokens)
+		if stop && input != "" {
+			responses = append(responses, s.stopBlock(block, estimatedInputTokens)...)
+		}
+	case isResponsesTextOutput(out):
+		item := s.items.ensureItem(event, out.Type)
+		hasReasoning := false
+		for i, part := range responsesOutputTextParts(out) {
+			responses = append(responses, s.updateText(item, i, part.Text, true, estimatedInputTokens)...)
+			if out.Type == responsesOutputTypeReasoning {
+				hasReasoning = hasReasoning || part.Text != ""
 				continue
 			}
-			text.WriteString(content.Text)
-			annotations = append(annotations, content.Annotations...)
+			if len(part.Annotations) > 0 {
+				block := s.ensureBlock(item, "text", i)
+				responses = append(responses, s.appendAnnotations(block, part.Annotations, estimatedInputTokens, true)...)
+			}
+			if stop && (part.Text != "" || len(part.Annotations) > 0) {
+				responses = append(responses, s.stopBlock(s.itemBlocks[item][i], estimatedInputTokens)...)
+			}
 		}
-		responses = append(responses, s.mergeFinalValue(block, text.String(), estimatedInputTokens)...)
-		responses = append(responses, s.appendAnnotations(block, annotations, estimatedInputTokens, true)...)
-	case "tool_use":
-		responses = append(responses, s.mergeFinalValue(block, item.ArgumentsString(), estimatedInputTokens)...)
+		if stop && hasReasoning {
+			responses = append(responses, s.stopBlock(s.itemBlocks[item][0], estimatedInputTokens)...)
+		}
 	}
-	if stop {
-		responses = append(responses, s.stopBlock(block, estimatedInputTokens)...)
-	}
-	return responses, nil
+	return responses
 }
 
 func (s *ResponsesToClaudeStreamState) appendAnnotations(block *responsesClaudeStreamBlock, annotations []any, estimatedInputTokens int, snapshot bool) []*dto.ClaudeResponse {
@@ -453,25 +397,19 @@ func (s *ResponsesToClaudeStreamState) appendAnnotations(block *responsesClaudeS
 	return responses
 }
 
-func (s *ResponsesToClaudeStreamState) finish(response *dto.OpenAIResponsesResponse, estimatedInputTokens int) ([]*dto.ClaudeResponse, error) {
-	if s.done {
-		return nil, nil
-	}
-	s.applyResponseMetadata(response)
+func (s *ResponsesToClaudeStreamState) finish(response *dto.OpenAIResponsesResponse, estimatedInputTokens int) []*dto.ClaudeResponse {
 	responses := make([]*dto.ClaudeResponse, 0)
 	if response != nil {
 		for outputIndex := range response.Output {
-			index := outputIndex
-			item := response.Output[outputIndex]
-			event := &dto.ResponsesStreamResponse{OutputIndex: &index, ItemID: item.ID, Item: &item}
-			itemResponses, err := s.applyOutputItem(event, estimatedInputTokens, true)
-			if err != nil {
-				return nil, err
-			}
-			responses = append(responses, itemResponses...)
+			event := &dto.ResponsesStreamResponse{OutputIndex: &outputIndex, Item: &response.Output[outputIndex]}
+			responses = append(responses, s.applyOutputItem(event, estimatedInputTokens, true)...)
 		}
 	}
 	for _, block := range s.blocks {
+		if block.Kind == "tool_use" && !block.Started {
+			block.CallID = block.ItemID
+			responses = append(responses, s.flushBlock(block, estimatedInputTokens)...)
+		}
 		responses = append(responses, s.stopBlock(block, estimatedInputTokens)...)
 	}
 	responses = append(responses, s.ensureMessageStart(estimatedInputTokens)...)
@@ -486,15 +424,5 @@ func (s *ResponsesToClaudeStreamState) finish(response *dto.OpenAIResponsesRespo
 		&dto.ClaudeResponse{Type: "message_stop"},
 	)
 	s.done = true
-	return responses, nil
-}
-
-func separatedResponsesDelta(delta string) string {
-	if strings.HasPrefix(delta, "\n\n") {
-		return delta
-	}
-	if strings.HasPrefix(delta, "\n") {
-		return "\n" + delta
-	}
-	return "\n\n" + delta
+	return responses
 }
