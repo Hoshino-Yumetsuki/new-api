@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
@@ -205,15 +206,83 @@ func claudeOutputFormatToResponsesText(config, legacyFormat json.RawMessage) (js
 		Type   string          `json:"type"`
 		Schema json.RawMessage `json:"schema"`
 	}
-	if err := kitutil.Unmarshal(format, &requested); err != nil {
+	if err := kitutil.UnmarshalNoCopy(format, &requested); err != nil {
 		return nil, fmt.Errorf("invalid Claude %s: %w", path, err)
 	}
 	if requested.Type != "json_schema" || kitutil.GetJsonType(requested.Schema) != "object" {
 		return nil, fmt.Errorf("Claude %s requires type json_schema and a schema object", path)
 	}
+	// Claude distinguishes omission from null. Don't make optional fields
+	// required or nullable just to satisfy Responses strict mode.
+	strict := supportsStrictResponsesSchema(ojson.ParseBytes(requested.Schema), 0)
 	return kitutil.Marshal(map[string]any{"format": map[string]any{
-		"type": "json_schema", "name": "response", "schema": requested.Schema, "strict": true,
+		"type": "json_schema", "name": "response", "schema": requested.Schema, "strict": strict,
 	}})
+}
+
+func supportsStrictResponsesSchema(schema ojson.Result, depth int) bool {
+	// Responses accepts at most ten levels of nesting.
+	if !schema.IsObject() || depth > 10 {
+		return false
+	}
+	var typ, properties, required ojson.Result
+	closed := false
+	for key, value := range schema.All() {
+		switch key.Str {
+		case "type":
+			typ = value
+		case "properties":
+			properties = value
+		case "required":
+			required = value
+		case "additionalProperties":
+			closed = value.Type == ojson.False
+		case "items":
+			if !supportsStrictResponsesSchema(value, depth+1) {
+				return false
+			}
+		case "$defs", "definitions", "anyOf":
+			if key.Str == "anyOf" && depth == 0 {
+				return false
+			}
+			// Visit definitions once rather than following potentially cyclic $refs.
+			for child := range value.Values() {
+				if !supportsStrictResponsesSchema(child, depth+1) {
+					return false
+				}
+			}
+		case "allOf", "oneOf", "not", "if", "then", "else", "dependentRequired", "dependentSchemas":
+			return false
+		}
+	}
+	if depth == 0 && typ.Str != "object" {
+		return false
+	}
+	if !properties.Exists() {
+		for kind := range typ.Values() {
+			if kind.Str == "object" {
+				return false
+			}
+		}
+		return true
+	}
+	if !closed || !properties.IsObject() || (required.Exists() && !required.IsArray()) {
+		return false
+	}
+	names := make(map[string]bool)
+	for name := range required.Values() {
+		if name.Type != ojson.String || names[name.Str] {
+			return false
+		}
+		names[name.Str] = true
+	}
+	for name, field := range properties.All() {
+		if !names[name.Str] || !supportsStrictResponsesSchema(field, depth+1) {
+			return false
+		}
+		delete(names, name.Str)
+	}
+	return len(names) == 0
 }
 
 // Keep tool arguments raw so rendering Responses' argument string does not

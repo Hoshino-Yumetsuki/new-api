@@ -82,6 +82,48 @@ func TestClaudeMessagesRequestToOpenAIResponsesExplicitFields(t *testing.T) {
 	}
 }
 
+func TestClaudeMessagesRequestToOpenAIResponsesSchemaStrictness(t *testing.T) {
+	const goal = `{"type":"object","properties":{"ok":{"type":"boolean"},"reason":{"type":"string"},"impossible":{"type":"boolean"}},"required":["ok","reason"],"additionalProperties":false}`
+	const optional = `{"type":"object","properties":{"enabled":{"type":"boolean","default":false}},"additionalProperties":false}`
+	const nested = `{"type":"object","properties":{"result":`
+	const required = `},"required":["result"],"additionalProperties":false}`
+	for _, tc := range []struct {
+		name   string
+		schema string
+		strict string
+	}{
+		{"goal verdict", goal, "false"},
+		{"nested optional", nested + optional + required, "false"},
+		{"array of optional objects", nested + `{"type":"array","items":` + optional + `}` + required, "false"},
+		{"optional in union", nested + `{"anyOf":[{"type":"null"},` + optional + `]}` + required, "false"},
+		{"local reference", `{"$defs":{"item":` + optional + `},"type":"object","properties":{"result":{"$ref":"#/$defs/item"}` + required, "false"},
+		{"legacy definitions", `{"definitions":{"item":` + optional + `},"type":"object","properties":{"result":{"$ref":"#/definitions/item"}` + required, "false"},
+		{"open object", `{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}`, "false"},
+		{"optional in allOf", nested + `{"allOf":[` + optional + `]}` + required, "false"},
+		{"duplicate required key", `{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok","ok"],"additionalProperties":false}`, "false"},
+		{"wrong required key", `{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["other"],"additionalProperties":false}`, "false"},
+		{"required array fields", nested + `{"type":"array","items":{"type":"object","properties":{"z":{"type":"boolean"},"a":{"type":"string"}},"required":["a","z"],"additionalProperties":false}}` + required, "true"},
+		{"required nullable", nested + `{"type":["boolean","null"]}` + required, "true"},
+		{"recursive reference", nested + `{"anyOf":[{"$ref":"#"},{"type":"null"}]}` + required, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			format := `{"type":"json_schema","schema":` + tc.schema + `}`
+			for _, req := range []dto.ClaudeRequest{
+				{OutputConfig: json.RawMessage(`{"format":` + format + `}`), Stream: lo.ToPtr(false)},
+				{OutputFormat: json.RawMessage(format), Stream: lo.ToPtr(true)},
+			} {
+				req.Model = "gpt-test"
+				req.Messages = []dto.ClaudeMessage{{Role: "user", Content: "evaluate"}}
+				got, err := ClaudeMessagesRequestToOpenAIResponses(t.Context(), req, nil)
+				require.NoError(t, err)
+				wire := kitutil.ObjectMember(got.Text, "format")
+				assert.Equal(t, tc.strict, string(kitutil.ObjectMember(wire, "strict")), "stream=%t", *req.Stream)
+				assert.Equal(t, tc.schema, string(kitutil.ObjectMember(wire, "schema")), "stream=%t", *req.Stream)
+			}
+		})
+	}
+}
+
 func TestClaudeMessagesRequestToOpenAIResponsesHistory(t *testing.T) {
 	var req dto.ClaudeRequest
 	require.NoError(t, kitutil.Unmarshal([]byte(`{
