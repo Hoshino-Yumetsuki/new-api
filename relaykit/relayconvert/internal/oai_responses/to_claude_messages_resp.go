@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/reasonmap"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
@@ -40,10 +41,7 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 				})
 			}
 		case responsesOutputTypeMessage:
-			for _, content := range output.Content {
-				if content.Type != "output_text" {
-					continue
-				}
+			for _, content := range responsesOutputTextParts(&output) {
 				block := dto.ClaudeMediaMessage{Type: "text", Text: kitutil.GetPointer(content.Text)}
 				if citations := responsesAnnotationsToClaude(content.Annotations, content.Text); len(citations) > 0 {
 					block.Citations, _ = kitutil.Marshal(citations)
@@ -56,11 +54,17 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 			if callID == "" {
 				callID = strings.TrimSpace(output.ID)
 			}
+			var input any
+			if output.Type == responsesOutputTypeCustomToolCall {
+				input = map[string]any{convmeta.CustomToolInputArgument: output.InputString()}
+			} else {
+				input = responsesArgumentsToClaudeInput(output.ArgumentsString())
+			}
 			claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{
 				Type:  "tool_use",
 				Id:    callID,
 				Name:  output.Name,
-				Input: responsesArgumentsToClaudeInput(output.ArgumentsString()),
+				Input: input,
 			})
 		}
 	}
@@ -71,12 +75,13 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 	return claudeResponse, usage, nil
 }
 
-func responsesArgumentsToClaudeInput(arguments string) map[string]any {
-	input := make(map[string]any)
+func responsesArgumentsToClaudeInput(arguments string) any {
 	if strings.TrimSpace(arguments) == "" {
-		return input
+		return map[string]any{}
 	}
-	if err := kitutil.Unmarshal([]byte(arguments), &input); err == nil && input != nil {
+	// Keep the same argument bytes as the stream, including large integer IDs.
+	input := json.RawMessage(arguments)
+	if kitutil.GetJsonType(input) == "object" && kitutil.Valid(input) {
 		return input
 	}
 	return map[string]any{"input": arguments}

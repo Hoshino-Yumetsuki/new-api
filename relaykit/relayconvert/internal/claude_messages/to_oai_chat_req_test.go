@@ -2,14 +2,172 @@ package claudemessages
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestClaudeMessagesRequestToOpenAIChatStreamFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stream   *bool
+		expected string
+	}{
+		{"streaming", lo.ToPtr(true), "true"},
+		{"nonstreaming", lo.ToPtr(false), "false"},
+		{"unspecified", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ClaudeMessagesRequestToOpenAIChat(t.Context(), dto.ClaudeRequest{
+				Model: "gpt-test", Stream: tc.stream,
+				Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
+			}, nil)
+			require.NoError(t, err)
+			wire, err := kitutil.Marshal(got)
+			require.NoError(t, err)
+			var request struct {
+				Stream json.RawMessage `json:"stream"`
+			}
+			require.NoError(t, kitutil.Unmarshal(wire, &request))
+			assert.Equal(t, tc.expected, string(request.Stream))
+		})
+	}
+}
+
+func TestClaudeMessagesRequestToOpenAIResponsesExplicitFields(t *testing.T) {
+	const schema = `{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"boolean"}},"required":["z","a"],"additionalProperties":false}`
+	for _, tc := range []struct {
+		name      string
+		stream    string
+		format    string
+		reasoning string
+	}{
+		{"streaming modern format", "true", `"output_config":{"effort":"low","format":{"type":"json_schema","schema":` + schema + `}},"thinking":{"type":"adaptive","display":"summarized"}`, `{"effort":"low","summary":"detailed"}`},
+		{"nonstreaming legacy format", "false", `"output_format":{"type":"json_schema","schema":` + schema + `},"thinking":{"type":"enabled","budget_tokens":1024,"display":"omitted"}`, `{"effort":"low"}`},
+		{"omitted stream flag", "", `"output_config":{"format":{"type":"json_schema","schema":` + schema + `}},"thinking":{"type":"disabled"}`, `{"effort":"none"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req dto.ClaudeRequest
+			stream := ""
+			if tc.stream != "" {
+				stream = `,"stream":` + tc.stream
+			}
+			require.NoError(t, kitutil.Unmarshal([]byte(`{
+				"model":"gpt-5.2","max_tokens":2048,"temperature":0,"top_p":0,"service_tier":"standard_only",
+				"metadata":{"user_id":"client-1"},"chat_template_kwargs":{"custom":false},"messages":[{"role":"user","content":"hello"}],
+				`+tc.format+stream+`}`), &req))
+			got, err := ClaudeMessagesRequestToOpenAIResponses(t.Context(), req, nil)
+			require.NoError(t, err)
+			wire, err := kitutil.Marshal(got)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"user_id":"client-1"}`, string(kitutil.ObjectMember(wire, "metadata")))
+			assert.JSONEq(t, `{"custom":false}`, string(kitutil.ObjectMember(wire, "chat_template_kwargs")))
+			assert.JSONEq(t, tc.reasoning, string(kitutil.ObjectMember(wire, "reasoning")))
+			format := kitutil.ObjectMember(kitutil.ObjectMember(wire, "text"), "format")
+			assert.JSONEq(t, `{"name":"response","schema":`+schema+`,"strict":true,"type":"json_schema"}`, string(format))
+			assert.Equal(t, schema, string(kitutil.ObjectMember(format, "schema")), "do not sort schema properties")
+			assert.Equal(t, `"default"`, string(kitutil.ObjectMember(wire, "service_tier")))
+			assert.Equal(t, `2048`, string(kitutil.ObjectMember(wire, "max_output_tokens")))
+			assert.Equal(t, `0`, string(kitutil.ObjectMember(wire, "temperature")))
+			assert.Equal(t, `0`, string(kitutil.ObjectMember(wire, "top_p")))
+			assert.Equal(t, tc.stream, string(kitutil.ObjectMember(wire, "stream")))
+		})
+	}
+}
+
+func TestClaudeMessagesRequestToOpenAIResponsesHistory(t *testing.T) {
+	var req dto.ClaudeRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"gpt-5.2","max_tokens":2048,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},
+		"system":[{"type":"text","text":"First rule."},{"type":"text","text":"Second rule."}],
+		"messages":[
+			{"role":"system","content":"","output_config":{"effort":"low"}},
+			{"role":"user","content":"read both files"},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"internal summary","signature":"opaque-signature"},
+				{"type":"text","text":"I can look."},
+				{"type":"tool_use","id":"toolu_first","name":"read","input":{"path":"first"}},
+				{"type":"redacted_thinking","data":"opaque-data"},
+				{"type":"tool_use","id":"toolu_second","name":"read","input":{}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"toolu_first","is_error":true,"content":[
+					{"type":"text","text":"access denied"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}}
+				]},
+				{"type":"tool_result","tool_use_id":"toolu_second","content":[]},
+				{"type":"text","text":"continue"}
+			]},
+			{"role":"system","content":"Keep answers brief."}
+		]
+	}`), &req))
+	got, err := ClaudeMessagesRequestToOpenAIResponses(t.Context(), req, nil)
+	require.NoError(t, err)
+	assert.JSONEq(t, `"First rule.\nSecond rule."`, string(got.Instructions))
+	require.NotNil(t, got.Reasoning)
+	assert.Equal(t, "low", got.Reasoning.Effort)
+	assert.JSONEq(t, `[
+		{"role":"user","content":"read both files"},
+		{"role":"assistant","content":[{"type":"output_text","text":"I can look.","annotations":[]}]},
+		{"type":"function_call","call_id":"toolu_first","name":"read","arguments":"{\"path\":\"first\"}"},
+		{"type":"function_call","call_id":"toolu_second","name":"read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"toolu_first","output":[
+			{"type":"input_text","text":"Tool execution failed."},
+			{"type":"input_text","text":"access denied"},
+			{"type":"input_image","image_url":"data:image/png;base64,aW1hZ2U=","detail":"auto"}
+		]},
+		{"type":"function_call_output","call_id":"toolu_second","output":""},
+		{"role":"user","content":[{"type":"input_text","text":"continue"}]},
+		{"role":"system","content":"Keep answers brief."}
+	]`, string(got.Input))
+}
+
+func TestClaudeMessagesRequestToOpenAIResponsesMappedThinkingAlias(t *testing.T) {
+	got, err := ClaudeMessagesRequestToOpenAIResponses(t.Context(), dto.ClaudeRequest{
+		Model:    "gpt-5.2",
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
+	}, &convmeta.Values{
+		OriginModelName: "claude-sonnet-4-6-thinking", UpstreamModelName: "gpt-5.2", ChannelMetaAttached: true,
+		ReasoningConversion: &dto.ReasoningConversionState{Mode: "enabled", Effort: "high"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-5.2", got.Model)
+	require.NotNil(t, got.Reasoning)
+	assert.Equal(t, "high", got.Reasoning.Effort)
+}
+
+func TestClaudeMessagesRequestToOpenAIResponsesDocuments(t *testing.T) {
+	ctx, diagnostics := convdiag.WithCollector(t.Context())
+	var req dto.ClaudeRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"model":"gpt-5.2","messages":[{"role":"user","content":[
+		{"type":"document","source":{"type":"text","media_type":"text/plain","data":"plain document"}},
+		{"type":"document","source":{"type":"url","url":"https://example.com/doc.pdf"}},
+		{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERg=="}},
+		{"type":"document","source":{"type":"content","content":[
+			{"type":"text","text":"embedded content"},
+			{"type":"image","source":{"type":"url","url":"https://example.com/embedded.png"}}
+		]}},
+		{"type":"image","source":{"type":"file","file_id":"file_anthropic_only"}}
+	]}]}`), &req))
+	got, err := ClaudeMessagesRequestToOpenAIResponses(ctx, req, nil)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"role":"user","content":[
+		{"type":"input_text","text":"plain document"},
+		{"type":"input_file","file_url":"https://example.com/doc.pdf"},
+		{"type":"input_file","file_data":"data:application/pdf;base64,JVBERg==","filename":"document.pdf"},
+		{"type":"input_text","text":"embedded content"},
+		{"type":"input_image","image_url":"https://example.com/embedded.png","detail":"auto"}
+	]}]`, string(got.Input))
+	require.Len(t, diagnostics.Diagnostics(), 1)
+	assert.Equal(t, "messages[0].content[4]", diagnostics.Diagnostics()[0].Path)
+}
 
 func TestClaudeMessagesRequestToOpenAIChatToolResultContent(t *testing.T) {
 	const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="

@@ -2,6 +2,7 @@ package geminichat
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -10,12 +11,13 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/jsonutil"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	sharedgemini "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
-func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest *dto.GeminiChatRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
+func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest *dto.GeminiChatRequest, info convmeta.Meta, forResponses bool) (*dto.GeneralOpenAIRequest, error) {
 	modelName := ""
 	isStream := false
 	if info != nil {
@@ -94,7 +96,7 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 				}
 				mediaContents = append(mediaContents, mediaContent)
 			} else if part.InlineData != nil || part.FileData != nil {
-				mediaContent, reason := geminiMediaToChatContent(part.InlineData, part.FileData)
+				mediaContent, reason := geminiMediaToChatContent(part.InlineData, part.FileData, forResponses)
 				if reason != "" {
 					kind := "inlineData"
 					if part.InlineData == nil {
@@ -110,12 +112,16 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 				}
 				mediaContents = append(mediaContents, mediaContent)
 			} else if part.FunctionCall != nil {
+				arguments := "{}"
+				if part.FunctionCall.Arguments != nil {
+					arguments = jsonutil.ToJSONString(part.FunctionCall.Arguments)
+				}
 				toolCall := dto.ToolCallRequest{
 					ID:   callHistory.add(part.FunctionCall),
 					Type: "function",
 					Function: dto.FunctionRequest{
 						Name:      part.FunctionCall.FunctionName,
-						Arguments: jsonutil.ToJSONString(part.FunctionCall.Arguments),
+						Arguments: arguments,
 					},
 				}
 				toolCalls = append(toolCalls, toolCall)
@@ -124,7 +130,26 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 					Role:       "tool",
 					ToolCallId: callHistory.match(part.FunctionResponse),
 				}
-				toolMessage.SetStringContent(jsonutil.ToJSONString(part.FunctionResponse.Response))
+				output := jsonutil.ToJSONString(part.FunctionResponse.Response)
+				toolMessage.SetStringContent(output)
+				if forResponses && len(part.FunctionResponse.Parts) > 0 {
+					var attachments []dto.GeminiPart
+					if err := kitutil.Unmarshal(part.FunctionResponse.Parts, &attachments); err != nil {
+						return nil, fmt.Errorf("contents[%d].parts[%d].functionResponse.parts: %w", contentIndex, partIndex, err)
+					}
+					if len(attachments) > 0 {
+						parts := make([]dto.MediaContent, 1, len(attachments)+1)
+						parts[0] = dto.MediaContent{Type: dto.ContentTypeText, Text: output}
+						for i, attachment := range attachments {
+							media, reason := geminiMediaToChatContent(attachment.InlineData, attachment.FileData, true)
+							if reason != "" || media.Type == dto.ContentTypeInputAudio {
+								return nil, fmt.Errorf("contents[%d].parts[%d].functionResponse.parts[%d]: Responses tool output requires text, images or files", contentIndex, partIndex, i)
+							}
+							parts = append(parts, media)
+						}
+						toolMessage.SetMediaContent(parts)
+					}
+				}
 				messages = append(messages, toolMessage)
 			}
 		}
@@ -167,6 +192,17 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 	if geminiRequest.GenerationConfig.CandidateCount != nil {
 		openaiRequest.N = kitutil.GetPointer(*geminiRequest.GenerationConfig.CandidateCount)
 	}
+	if penalty := geminiRequest.GenerationConfig.PresencePenalty; penalty != nil {
+		openaiRequest.PresencePenalty = kitutil.GetPointer(float64(*penalty))
+	}
+	if penalty := geminiRequest.GenerationConfig.FrequencyPenalty; penalty != nil {
+		openaiRequest.FrequencyPenalty = kitutil.GetPointer(float64(*penalty))
+	}
+	responseFormat, err := geminiResponseFormatToChat(ctx, &geminiRequest.GenerationConfig)
+	if err != nil {
+		return nil, err
+	}
+	openaiRequest.ResponseFormat = responseFormat
 
 	if len(geminiRequest.GetTools()) > 0 {
 		var tools []dto.ToolCallRequest
@@ -207,6 +243,47 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 	return openaiRequest, nil
 }
 
+func geminiResponseFormatToChat(ctx context.Context, config *dto.GeminiChatGenerationConfig) (*dto.ResponseFormat, error) {
+	if !strings.EqualFold(strings.TrimSpace(config.ResponseMimeType), "application/json") {
+		return nil, nil
+	}
+	schema := config.ResponseJsonSchema
+	if kitutil.GetJsonType(schema) == "null" {
+		schema = nil
+	}
+	if config.ResponseSchema != nil {
+		if len(schema) > 0 {
+			return nil, fmt.Errorf("generationConfig cannot specify both responseSchema and responseJsonSchema")
+		}
+		converted, dropped := sharedgemini.OpenAPISchemaToJSONSchema(config.ResponseSchema)
+		if len(dropped) > 0 {
+			convdiag.Add(ctx, types.ConversionDiagnostic{
+				Code:     "gemini_schema_keyword_dropped",
+				Path:     "generationConfig.responseSchema",
+				Message:  fmt.Sprintf("JSON Schema has no equivalent for Gemini schema keywords %s; they were dropped", strings.Join(dropped, ", ")),
+				Severity: types.ConversionDiagnosticWarning,
+			})
+		}
+		var err error
+		schema, err = kitutil.Marshal(converted)
+		if err != nil {
+			return nil, fmt.Errorf("generationConfig.responseSchema: %w", err)
+		}
+	}
+	if len(schema) == 0 {
+		return &dto.ResponseFormat{Type: "json_object"}, nil
+	}
+	format, err := kitutil.Marshal(dto.FormatJsonSchema{
+		Name:   "gemini_response",
+		Schema: schema,
+		Strict: json.RawMessage(`false`),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("generationConfig.responseJsonSchema: %w", err)
+	}
+	return &dto.ResponseFormat{Type: "json_schema", JsonSchema: format}, nil
+}
+
 // chatImageMediaTypes are the image formats Chat Completions accepts.
 var chatImageMediaTypes = map[string]struct{}{
 	"image/png":  {},
@@ -220,9 +297,16 @@ var chatImageMediaTypes = map[string]struct{}{
 // URL, PDF as an inline file, text files as text, and WAV or MP3 as inline
 // audio. Whether the model accepts the part is left to the upstream. A
 // non-empty reason means the media has no Chat content part.
-func geminiMediaToChatContent(inlineData *dto.GeminiInlineData, fileData *dto.GeminiFileData) (dto.MediaContent, string) {
+func geminiMediaToChatContent(inlineData *dto.GeminiInlineData, fileData *dto.GeminiFileData, forResponses bool) (dto.MediaContent, string) {
 	if inlineData == nil {
+		if fileData == nil || fileData.FileUri == "" {
+			return dto.MediaContent{}, "missing Gemini file URI"
+		}
 		mimeType := strings.ToLower(strings.TrimSpace(fileData.MimeType))
+		if forResponses && (mimeType == "application/pdf" || relaymedia.IsTextMimeType(mimeType)) &&
+			(strings.HasPrefix(fileData.FileUri, "https://") || strings.HasPrefix(fileData.FileUri, "http://")) {
+			return dto.MediaContent{Type: dto.ContentTypeFile, File: &dto.MessageFile{FileURL: fileData.FileUri}}, ""
+		}
 		if mimeType == "image/jpg" {
 			mimeType = "image/jpeg"
 		}

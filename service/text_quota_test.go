@@ -1404,6 +1404,13 @@ func TestCalculateTextToolCallSurchargeDoesNotInferSearchForResponses(t *testing
 
 	assert.True(t, surcharge.IsZero())
 	assert.Empty(t, summary.ToolSurchargeItems)
+
+	relayInfo.RelayMode = relayconstant.RelayModeChatCompletions
+	relayInfo.RequestConversionChain = []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses}
+	relayInfo.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
+	calculateTextToolCallSurcharge(ctx, relayInfo, summary)
+	require.Len(t, summary.ToolSurchargeItems, 1)
+	assert.Equal(t, 1, summary.ToolSurchargeItems[0].Count, "converted Responses search must not also incur the Chat fallback")
 }
 
 // Every BuiltInTools count is bounded by MaxBillableToolCallCount at

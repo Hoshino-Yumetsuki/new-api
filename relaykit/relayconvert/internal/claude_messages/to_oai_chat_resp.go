@@ -35,108 +35,126 @@ func StopReasonClaudeToOpenAI(reason string) string {
 }
 
 func StreamResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.ChatCompletionsStreamResponse {
-	var response dto.ChatCompletionsStreamResponse
-	response.Object = "chat.completion.chunk"
-	response.Model = claudeResponse.Model
-	response.Choices = make([]dto.ChatCompletionsStreamResponseChoice, 0)
-	tools := make([]dto.ToolCallResponse, 0)
-	fcIdx := 0
-	if claudeResponse.Index != nil {
-		fcIdx = *claudeResponse.Index
-	}
+	response := dto.ChatCompletionsStreamResponse{Object: "chat.completion.chunk", Model: claudeResponse.Model}
 	var choice dto.ChatCompletionsStreamResponseChoice
-	if claudeResponse.Type == "message_start" {
+	switch claudeResponse.Type {
+	case "message_start":
 		if claudeResponse.Message != nil {
 			response.Id = claudeResponse.Message.Id
 			response.Model = claudeResponse.Message.Model
 		}
 		choice.Delta.SetContentString("")
 		choice.Delta.Role = "assistant"
-	} else if claudeResponse.Type == "content_block_start" {
-		if claudeResponse.ContentBlock != nil {
-			if claudeResponse.ContentBlock.Type == "text" && claudeResponse.ContentBlock.Text != nil {
-				choice.Delta.SetContentString(*claudeResponse.ContentBlock.Text)
-				annotations, err := claudeCitationsToChat(claudeResponse.ContentBlock.Citations, *claudeResponse.ContentBlock.Text, 0)
+	case "content_block_start":
+		block := claudeResponse.ContentBlock
+		if block == nil {
+			return nil
+		}
+		switch block.Type {
+		case "text":
+			choice.Delta.Content = block.Text
+			annotations, err := claudeCitationsToChat(block.Citations, block.GetText(), 0)
+			if err == nil {
+				choice.Delta.Annotations, _ = marshalChatAnnotations(annotations)
+			}
+		case "thinking":
+			choice.Delta.ReasoningContent = block.Thinking
+		case "tool_use":
+			return chatToolChunk(claudeResponse.Model, claudeResponse.GetIndex(), block.Id, block.Name, initialToolArguments(block.Input))
+		}
+	case "content_block_delta":
+		delta := claudeResponse.Delta
+		if delta == nil {
+			return nil
+		}
+		choice.Delta.Content = delta.Text
+		switch delta.Type {
+		case "input_json_delta":
+			if delta.PartialJson == nil || *delta.PartialJson == "" {
+				return nil
+			}
+			return chatToolChunk(claudeResponse.Model, claudeResponse.GetIndex(), "", "", *delta.PartialJson)
+		case "signature_delta":
+			signatureContent := "\n"
+			choice.Delta.ReasoningContent = &signatureContent
+		case "thinking_delta":
+			choice.Delta.ReasoningContent = delta.Thinking
+		case "citations_delta":
+			if len(delta.Citation) > 0 {
+				raw, _ := kitutil.Marshal([]json.RawMessage{delta.Citation})
+				annotations, err := claudeCitationsToChat(raw, "", 0)
 				if err == nil {
 					choice.Delta.Annotations, _ = marshalChatAnnotations(annotations)
 				}
 			}
-			if claudeResponse.ContentBlock.Type == "tool_use" {
-				tools = append(tools, dto.ToolCallResponse{
-					Index: kitutil.GetPointer(fcIdx),
-					ID:    claudeResponse.ContentBlock.Id,
-					Type:  "function",
-					Function: dto.FunctionResponse{
-						Name:      claudeResponse.ContentBlock.Name,
-						Arguments: "",
-					},
-				})
-			}
-		} else {
-			return nil
 		}
-	} else if claudeResponse.Type == "content_block_delta" {
-		if claudeResponse.Delta != nil {
-			choice.Delta.Content = claudeResponse.Delta.Text
-			switch claudeResponse.Delta.Type {
-			case "input_json_delta":
-				tools = append(tools, dto.ToolCallResponse{
-					Type:  "function",
-					Index: kitutil.GetPointer(fcIdx),
-					Function: dto.FunctionResponse{
-						Arguments: *claudeResponse.Delta.PartialJson,
-					},
-				})
-			case "signature_delta":
-				signatureContent := "\n"
-				choice.Delta.ReasoningContent = &signatureContent
-			case "thinking_delta":
-				choice.Delta.ReasoningContent = claudeResponse.Delta.Thinking
-			case "citations_delta":
-				if len(claudeResponse.Delta.Citation) > 0 {
-					raw, _ := kitutil.Marshal([]json.RawMessage{claudeResponse.Delta.Citation})
-					annotations, err := claudeCitationsToChat(raw, "", 0)
-					if err == nil {
-						choice.Delta.Annotations, _ = marshalChatAnnotations(annotations)
-					}
-				}
-			}
-		}
-	} else if claudeResponse.Type == "message_delta" {
+	case "message_delta":
 		if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 			finishReason := StopReasonClaudeToOpenAI(*claudeResponse.Delta.StopReason)
-			if finishReason != "null" {
+			if finishReason != "" && finishReason != "null" {
 				choice.FinishReason = &finishReason
 			}
 		}
-	} else if claudeResponse.Type == "message_stop" {
-		return nil
-	} else {
+	}
+	if choice.Delta.Role == "" && choice.Delta.GetContentString() == "" && choice.Delta.GetReasoningContent() == "" &&
+		len(choice.Delta.Annotations) == 0 && choice.FinishReason == nil {
 		return nil
 	}
-	if len(tools) > 0 {
-		choice.Delta.Content = nil
-		choice.Delta.ToolCalls = tools
-	}
-	response.Choices = append(response.Choices, choice)
-
+	response.Choices = []dto.ChatCompletionsStreamResponseChoice{choice}
 	return &response
+}
+
+func chatToolChunk(model string, index int, id, name, arguments string) *dto.ChatCompletionsStreamResponse {
+	return &dto.ChatCompletionsStreamResponse{
+		Object: "chat.completion.chunk",
+		Model:  model,
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+			ToolCalls: []dto.ToolCallResponse{{
+				Index: &index,
+				ID:    id,
+				Type:  "function",
+				Function: dto.FunctionResponse{
+					Name:      name,
+					Arguments: arguments,
+				},
+			}},
+		}}},
+	}
+}
+
+func initialToolArguments(input any) string {
+	if input == nil {
+		return ""
+	}
+	// Anthropic's empty object is the placeholder for subsequent JSON deltas.
+	if object, ok := input.(map[string]any); ok && len(object) == 0 {
+		return ""
+	}
+	encoded, err := kitutil.Marshal(input)
+	arguments := string(encoded)
+	if err != nil || arguments == "{}" || arguments == "null" {
+		return ""
+	}
+	return arguments
 }
 
 // ClaudeToChatStreamState translates Anthropic content block indexes into the
 // independent, dense index space used by Chat Completions tool_calls. Text and
 // thinking blocks therefore do not create holes in the downstream tool array.
 type ClaudeToChatStreamState struct {
-	toolIndexByContentBlock map[int]int
-	blockTypeByContentBlock map[int]string
-	nextToolIndex           int
+	toolsByContentBlock map[int]chatStreamTool
+	hostedContentBlocks map[int]struct{}
+	nextToolIndex       int
+	finishSent          bool
+}
+
+type chatStreamTool struct {
+	index        int
+	hasArguments bool
 }
 
 func NewClaudeToChatStreamState() *ClaudeToChatStreamState {
-	return &ClaudeToChatStreamState{
-		toolIndexByContentBlock: make(map[int]int),
-		blockTypeByContentBlock: make(map[int]string),
-	}
+	return &ClaudeToChatStreamState{}
 }
 
 func (s *ClaudeToChatStreamState) ConvertChunk(claudeResponse *dto.ClaudeResponse) (*dto.ChatCompletionsStreamResponse, error) {
@@ -146,20 +164,12 @@ func (s *ClaudeToChatStreamState) ConvertChunk(claudeResponse *dto.ClaudeRespons
 	if claudeResponse == nil {
 		return nil, nil
 	}
-	if s.toolIndexByContentBlock == nil {
-		s.toolIndexByContentBlock = make(map[int]int)
-	}
-	if s.blockTypeByContentBlock == nil {
-		s.blockTypeByContentBlock = make(map[int]string)
-	}
-
-	converted := *claudeResponse
 	switch claudeResponse.Type {
 	case "content_block_start":
 		if claudeResponse.ContentBlock == nil {
 			break
 		}
-		blockType := strings.TrimSpace(claudeResponse.ContentBlock.Type)
+		blockType := claudeResponse.ContentBlock.Type
 		if blockType == "" {
 			break
 		}
@@ -167,20 +177,29 @@ func (s *ClaudeToChatStreamState) ConvertChunk(claudeResponse *dto.ClaudeRespons
 			return nil, fmt.Errorf("Claude content block stream start is missing index")
 		}
 		contentBlockIndex := *claudeResponse.Index
-		s.blockTypeByContentBlock[contentBlockIndex] = blockType
 		if blockType != "tool_use" {
 			if isClaudeHostedToolStreamBlock(blockType) {
+				if s.hostedContentBlocks == nil {
+					s.hostedContentBlocks = make(map[int]struct{})
+				}
+				s.hostedContentBlocks[contentBlockIndex] = struct{}{}
 				return nil, nil
 			}
 			break
 		}
-		toolIndex, exists := s.toolIndexByContentBlock[contentBlockIndex]
-		if !exists {
-			toolIndex = s.nextToolIndex
-			s.nextToolIndex++
-			s.toolIndexByContentBlock[contentBlockIndex] = toolIndex
+		if s.toolsByContentBlock == nil {
+			s.toolsByContentBlock = make(map[int]chatStreamTool)
 		}
-		converted.Index = kitutil.GetPointer(toolIndex)
+		tool, exists := s.toolsByContentBlock[contentBlockIndex]
+		if !exists {
+			tool.index = s.nextToolIndex
+			s.nextToolIndex++
+		}
+		block := claudeResponse.ContentBlock
+		arguments := initialToolArguments(block.Input)
+		tool.hasArguments = arguments != ""
+		s.toolsByContentBlock[contentBlockIndex] = tool
+		return chatToolChunk(claudeResponse.Model, tool.index, block.Id, block.Name, arguments), nil
 	case "content_block_delta":
 		if claudeResponse.Delta == nil || claudeResponse.Delta.Type != "input_json_delta" {
 			break
@@ -192,21 +211,46 @@ func (s *ClaudeToChatStreamState) ConvertChunk(claudeResponse *dto.ClaudeRespons
 			return nil, fmt.Errorf("Claude tool-use stream delta is missing partial JSON")
 		}
 		contentBlockIndex := *claudeResponse.Index
-		toolIndex, exists := s.toolIndexByContentBlock[contentBlockIndex]
+		tool, exists := s.toolsByContentBlock[contentBlockIndex]
 		if !exists {
-			if isClaudeHostedToolStreamBlock(s.blockTypeByContentBlock[contentBlockIndex]) {
+			if _, hosted := s.hostedContentBlocks[contentBlockIndex]; hosted {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("Claude tool-use stream delta references unknown content block index %d", contentBlockIndex)
 		}
-		converted.Index = kitutil.GetPointer(toolIndex)
-	case "content_block_stop":
-		if claudeResponse.Index != nil {
-			delete(s.blockTypeByContentBlock, *claudeResponse.Index)
+		if *claudeResponse.Delta.PartialJson == "" {
+			return nil, nil
 		}
+		if !tool.hasArguments {
+			tool.hasArguments = true
+			s.toolsByContentBlock[contentBlockIndex] = tool
+		}
+		return chatToolChunk(claudeResponse.Model, tool.index, "", "", *claudeResponse.Delta.PartialJson), nil
+	case "content_block_stop":
+		if claudeResponse.Index == nil {
+			break
+		}
+		contentBlockIndex := *claudeResponse.Index
+		delete(s.hostedContentBlocks, contentBlockIndex)
+		tool, exists := s.toolsByContentBlock[contentBlockIndex]
+		if !exists {
+			break
+		}
+		delete(s.toolsByContentBlock, contentBlockIndex)
+		if !tool.hasArguments {
+			// A parameterless call may finish without a single JSON delta.
+			return chatToolChunk(claudeResponse.Model, tool.index, "", "", "{}"), nil
+		}
+	case "message_delta":
+		if s.finishSent {
+			return nil, nil
+		}
+		chunk := StreamResponseClaude2OpenAI(claudeResponse)
+		s.finishSent = chunk != nil
+		return chunk, nil
 	}
 
-	return StreamResponseClaude2OpenAI(&converted), nil
+	return StreamResponseClaude2OpenAI(claudeResponse), nil
 }
 
 func isClaudeHostedToolStreamBlock(blockType string) bool {
@@ -580,10 +624,17 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 				}
 			case "tool_use":
 				claudeInfo.ResponseText.WriteString(block.Name)
+				if oaiResponse != nil {
+					for _, choice := range oaiResponse.Choices {
+						for _, call := range choice.Delta.ToolCalls {
+							claudeInfo.ResponseText.WriteString(call.Function.Arguments)
+						}
+					}
+				}
 				claudeInfo.ToolUseCount++
 			}
 		}
-	} else {
+	} else if claudeResponse.Type != "content_block_stop" || oaiResponse == nil {
 		return false
 	}
 	if oaiResponse != nil {

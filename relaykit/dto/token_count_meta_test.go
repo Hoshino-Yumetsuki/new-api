@@ -38,6 +38,14 @@ func TestTokenCountMetaCountsAgentLoopContent(t *testing.T) {
 			toolCount: 1,
 		},
 		{
+			name: "legacy chat function",
+			raw: `{"model":"m","messages":[
+				{"role":"assistant","content":null,"function_call":{"name":"read_file","arguments":"{\"path\":\"main.go\"}"}},
+				{"role":"function","name":"read_file","content":"done"}]}`,
+			request:  &GeneralOpenAIRequest{},
+			contains: []string{`{"path":"main.go"}`, "done"},
+		},
+		{
 			name: "responses",
 			raw: `{"model":"m","instructions":"Be brief.\nUse tools.","input":[
 				{"type":"message","role":"user","content":[{"type":"input_text","text":"show main.go"}]},

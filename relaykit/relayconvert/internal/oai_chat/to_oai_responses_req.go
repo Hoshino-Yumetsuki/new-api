@@ -40,11 +40,22 @@ func normalizeChatImageURLToString(v any) any {
 	}
 }
 
-func convertChatResponseFormatToResponsesText(reqFormat *dto.ResponseFormat) json.RawMessage {
-	if reqFormat == nil || strings.TrimSpace(reqFormat.Type) == "" {
+func convertChatResponseFormatToResponsesText(reqFormat *dto.ResponseFormat, verbosity json.RawMessage) json.RawMessage {
+	text := make(map[string]any, 2)
+	if kitutil.GetJsonType(verbosity) == "string" {
+		text["verbosity"] = verbosity
+	}
+	if reqFormat != nil && strings.TrimSpace(reqFormat.Type) != "" {
+		text["format"] = convertChatResponseFormat(reqFormat)
+	}
+	if len(text) == 0 {
 		return nil
 	}
+	textRaw, _ := kitutil.Marshal(text)
+	return textRaw
+}
 
+func convertChatResponseFormat(reqFormat *dto.ResponseFormat) map[string]any {
 	format := map[string]any{
 		"type": reqFormat.Type,
 	}
@@ -75,10 +86,7 @@ func convertChatResponseFormatToResponsesText(reqFormat *dto.ResponseFormat) jso
 		}
 	}
 
-	textRaw, _ := kitutil.Marshal(map[string]any{
-		"format": format,
-	})
-	return textRaw
+	return format
 }
 
 func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.GeneralOpenAIRequest) (*dto.OpenAIResponsesRequest, error) {
@@ -93,8 +101,12 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 	}
 
 	var instructionsParts []string
+	leadingInstructions := true
 	inputItems := make([]map[string]any, 0, len(req.Messages))
-	customCallIDs := make(map[string]struct{})
+	var customCallIDs map[string]struct{}
+	var legacyID, legacyName string
+	var reservedIDs map[string]bool
+	nextLegacyID := 0
 
 	for _, msg := range req.Messages {
 		role := strings.TrimSpace(msg.Role)
@@ -102,14 +114,21 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 			continue
 		}
 
+		instructionRole := role == "system" || role == "developer"
+		leadingInstructions = leadingInstructions && instructionRole
 		if role == "tool" || role == "function" {
 			callID := strings.TrimSpace(msg.ToolCallId)
+			if role == "function" && callID == "" && legacyID != "" && (msg.Name == nil || *msg.Name == legacyName) {
+				callID, legacyID = legacyID, ""
+			}
 
 			var output any
 			if msg.Content == nil {
 				output = ""
 			} else if msg.IsStringContent() {
 				output = msg.StringContent()
+			} else if parts := chatToolOutputParts(&msg); len(parts) > 0 && callID != "" {
+				output = parts
 			} else {
 				if b, err := kitutil.Marshal(msg.Content); err == nil {
 					output = string(b)
@@ -138,8 +157,9 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 			continue
 		}
 
-		// Prefer mapping system/developer messages into `instructions`.
-		if role == "system" || role == "developer" {
+		// Only lift leading instructions. Later updates must stay in history
+		// so they do not retroactively apply to earlier turns.
+		if leadingInstructions {
 			if msg.Content == nil {
 				continue
 			}
@@ -165,58 +185,29 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 			continue
 		}
 
-		item := map[string]any{
-			"role": role,
-		}
-
-		if msg.Content == nil {
-			item["content"] = ""
-		} else if msg.IsStringContent() {
-			item["content"] = msg.StringContent()
+		var content any
+		if msg.Content == nil || msg.IsStringContent() {
+			if text := msg.StringContent(); text != "" {
+				content = text
+			}
 		} else {
 			parts := msg.ParseContent()
 			contentParts := make([]map[string]any, 0, len(parts))
 			for _, part := range parts {
 				switch part.Type {
 				case dto.ContentTypeText:
-					textType := "input_text"
 					if role == "assistant" {
-						textType = "output_text"
+						contentParts = append(contentParts, map[string]any{"type": "output_text", "text": part.Text, "annotations": []any{}})
+					} else {
+						contentParts = append(contentParts, map[string]any{"type": "input_text", "text": part.Text})
 					}
-					contentParts = append(contentParts, map[string]any{
-						"type": textType,
-						"text": part.Text,
-					})
-				case dto.ContentTypeImageURL:
-					var sourceDetail string
-					if img := part.GetImageMedia(); img != nil {
-						sourceDetail = img.Detail
-					}
-					contentParts = append(contentParts, map[string]any{
-						"type":      "input_image",
-						"image_url": normalizeChatImageURLToString(part.ImageUrl),
-						"detail":    relaymedia.ResponsesImageDetail(sourceDetail),
-					})
+				case dto.ContentTypeImageURL, dto.ContentTypeFile:
+					contentParts = append(contentParts, chatMediaToResponsesInput(part))
 				case dto.ContentTypeInputAudio:
 					contentParts = append(contentParts, map[string]any{
 						"type":        "input_audio",
 						"input_audio": part.InputAudio,
 					})
-				case dto.ContentTypeFile:
-					// Responses carries the file fields on the input_file part itself.
-					inputFile := map[string]any{"type": "input_file"}
-					if file := part.GetFile(); file != nil {
-						if file.FileName != "" {
-							inputFile["filename"] = file.FileName
-						}
-						if file.FileData != "" {
-							inputFile["file_data"] = file.FileData
-						}
-						if file.FileId != "" {
-							inputFile["file_id"] = file.FileId
-						}
-					}
-					contentParts = append(contentParts, inputFile)
 				case dto.ContentTypeVideoUrl:
 					contentParts = append(contentParts, map[string]any{
 						"type":      "input_video",
@@ -228,11 +219,41 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 					})
 				}
 			}
-			item["content"] = contentParts
+			if len(contentParts) > 0 {
+				content = contentParts
+			}
 		}
-		inputItems = append(inputItems, item)
+		if content != nil || role != "assistant" || (len(msg.ToolCalls) == 0 && msg.FunctionCall == nil) {
+			if content == nil {
+				content = ""
+			}
+			inputItems = append(inputItems, map[string]any{"role": role, "content": content})
+		}
 
 		if role == "assistant" {
+			if fn := msg.FunctionCall; fn != nil && fn.Name != "" {
+				// Legacy functions are serial and have no IDs. Allocate stable IDs
+				// without colliding with modern calls anywhere in a mixed history.
+				if reservedIDs == nil {
+					reservedIDs = make(map[string]bool)
+					for i := range req.Messages {
+						for _, call := range req.Messages[i].ParseToolCalls() {
+							reservedIDs[strings.TrimSpace(call.ID)] = true
+						}
+					}
+				}
+				for {
+					nextLegacyID++
+					legacyID = fmt.Sprintf("call_legacy_%d", nextLegacyID)
+					if !reservedIDs[legacyID] {
+						break
+					}
+				}
+				legacyName = fn.Name
+				inputItems = append(inputItems, map[string]any{
+					"type": "function_call", "call_id": legacyID, "name": fn.Name, "arguments": fn.Arguments,
+				})
+			}
 			for _, tc := range msg.ParseToolCalls() {
 				callID := strings.TrimSpace(tc.ID)
 				if callID == "" {
@@ -245,7 +266,7 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 					}
 					inputItems = append(inputItems, map[string]any{
 						"type":      "function_call",
-						"call_id":   tc.ID,
+						"call_id":   callID,
 						"name":      name,
 						"arguments": tc.Function.Arguments,
 					})
@@ -263,10 +284,13 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 					if name == "" {
 						continue
 					}
+					if customCallIDs == nil {
+						customCallIDs = make(map[string]struct{})
+					}
 					customCallIDs[callID] = struct{}{}
 					inputItems = append(inputItems, map[string]any{
 						"type":    "custom_tool_call",
-						"call_id": tc.ID,
+						"call_id": callID,
 						"name":    name,
 						"input":   custom.Input,
 					})
@@ -291,12 +315,13 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, tool := range req.Tools {
 			switch tool.Type {
-			case "function":
+			case "function", "":
 				tools = append(tools, map[string]any{
 					"type":        "function",
 					"name":        tool.Function.Name,
 					"description": tool.Function.Description,
 					"parameters":  tool.Function.Parameters,
+					"strict":      lo.FromPtr(tool.Function.Strict),
 				})
 			case dto.CustomType:
 				if len(tool.Custom) > 0 {
@@ -406,20 +431,21 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 		parallelToolCallsRaw, _ = kitutil.Marshal(*req.ParallelTooCalls)
 	}
 
-	textRaw := convertChatResponseFormatToResponsesText(req.ResponseFormat)
-
-	maxOutputTokens := lo.FromPtrOr(req.MaxTokens, uint(0))
-	if req.MaxCompletionTokens != nil {
-		maxOutputTokens = *req.MaxCompletionTokens
+	maxOutputTokens := req.MaxCompletionTokens
+	if maxOutputTokens == nil {
+		maxOutputTokens = req.MaxTokens
 	}
-	// OpenAI Responses API rejects max_output_tokens < 16 when explicitly provided.
-	//if maxOutputTokens > 0 && maxOutputTokens < 16 {
-	//	maxOutputTokens = 16
-	//}
 
-	var topP *float64
-	if req.TopP != nil {
-		topP = kitutil.GetPointer(lo.FromPtr(req.TopP))
+	// Responses always sends usage in its terminal event. Chat's include_usage
+	// controls whether the relay emits a downstream usage chunk, not the upstream request.
+	var streamOptions *dto.StreamOptions
+	if lo.FromPtr(req.Stream) && req.StreamOptions != nil && req.StreamOptions.IncludeObfuscation != nil {
+		streamOptions = &dto.StreamOptions{IncludeObfuscation: req.StreamOptions.IncludeObfuscation}
+	}
+
+	var serviceTier string
+	if kitutil.GetJsonType(req.ServiceTier) == "string" {
+		serviceTier = kitutil.JsonRawMessageToString(req.ServiceTier)
 	}
 
 	var frequencyPenaltyRaw, presencePenaltyRaw json.RawMessage
@@ -439,27 +465,30 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 	}
 
 	out := &dto.OpenAIResponsesRequest{
-		Model:             req.Model,
-		Input:             inputRaw,
-		Instructions:      instructionsRaw,
-		Stream:            req.Stream,
-		Temperature:       req.Temperature,
-		Text:              textRaw,
-		ToolChoice:        toolChoiceRaw,
-		Tools:             toolsRaw,
-		TopP:              topP,
-		FrequencyPenalty:  frequencyPenaltyRaw,
-		PresencePenalty:   presencePenaltyRaw,
-		User:              req.User,
-		ParallelToolCalls: parallelToolCallsRaw,
-		Store:             req.Store,
-		Metadata:          req.Metadata,
-		PromptCacheKey:    promptCacheKeyRaw,
-		EnableThinking:    req.EnableThinking,
-		ThinkingBudget:    req.ThinkingBudget,
-	}
-	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
-		out.MaxOutputTokens = lo.ToPtr(maxOutputTokens)
+		Model:                req.Model,
+		Input:                inputRaw,
+		Instructions:         instructionsRaw,
+		Stream:               req.Stream,
+		StreamOptions:        streamOptions,
+		MaxOutputTokens:      maxOutputTokens,
+		Temperature:          req.Temperature,
+		Text:                 convertChatResponseFormatToResponsesText(req.ResponseFormat, req.Verbosity),
+		ToolChoice:           toolChoiceRaw,
+		Tools:                toolsRaw,
+		TopP:                 req.TopP,
+		FrequencyPenalty:     frequencyPenaltyRaw,
+		PresencePenalty:      presencePenaltyRaw,
+		User:                 req.User,
+		ServiceTier:          serviceTier,
+		SafetyIdentifier:     req.SafetyIdentifier,
+		ParallelToolCalls:    parallelToolCallsRaw,
+		Store:                req.Store,
+		Metadata:             req.Metadata,
+		PromptCacheKey:       promptCacheKeyRaw,
+		PromptCacheOptions:   req.PromptCacheOptions,
+		PromptCacheRetention: req.PromptCacheRetention,
+		EnableThinking:       req.EnableThinking,
+		ThinkingBudget:       req.ThinkingBudget,
 	}
 
 	reasoningIntent, diagnostics, err := reasoning.FromOpenAIChat(req)
@@ -472,4 +501,56 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 	}
 
 	return out, nil
+}
+
+func chatMediaToResponsesInput(part dto.MediaContent) map[string]any {
+	if part.Type == dto.ContentTypeImageURL {
+		var detail string
+		if img := part.GetImageMedia(); img != nil {
+			detail = img.Detail
+		}
+		return map[string]any{
+			"type": "input_image", "image_url": normalizeChatImageURLToString(part.ImageUrl),
+			"detail": relaymedia.ResponsesImageDetail(detail),
+		}
+	}
+	input := map[string]any{"type": "input_file"}
+	if file := part.GetFile(); file != nil {
+		if file.FileName != "" {
+			input["filename"] = file.FileName
+		}
+		if file.FileData != "" {
+			input["file_data"] = file.FileData
+		}
+		if file.FileId != "" {
+			input["file_id"] = file.FileId
+		}
+		if file.FileURL != "" {
+			input["file_url"] = file.FileURL
+		}
+	}
+	return input
+}
+
+// Preserve structured tool output instead of JSON-encoding it as model text.
+func chatToolOutputParts(msg *dto.Message) []map[string]any {
+	content := msg.ParseContent()
+	if raw, ok := msg.Content.([]any); ok && len(raw) != len(content) {
+		return nil
+	}
+	if len(content) == 0 {
+		return nil
+	}
+	parts := make([]map[string]any, 0, len(content))
+	for _, part := range content {
+		switch part.Type {
+		case dto.ContentTypeText:
+			parts = append(parts, map[string]any{"type": "input_text", "text": part.Text})
+		case dto.ContentTypeImageURL, dto.ContentTypeFile:
+			parts = append(parts, chatMediaToResponsesInput(part))
+		default:
+			return nil
+		}
+	}
+	return parts
 }

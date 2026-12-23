@@ -306,6 +306,38 @@ func TestStreamResponseOpenAI2ClaudeStartsAllInitialToolBlocks(t *testing.T) {
 
 }
 
+func TestStreamResponseOpenAI2ClaudeStartsToolsInDeliveryOrder(t *testing.T) {
+	info := &convmeta.Values{SendResponseCount: 1}
+	first := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+			ToolCalls: []dto.ToolCallResponse{
+				{Index: ptr(0), ID: "call_a", Function: dto.FunctionResponse{Arguments: `{"key":`}},
+				{Index: ptr(1), ID: "call_b", Function: dto.FunctionResponse{Name: "second", Arguments: `{}`}},
+			},
+		}}},
+	}, info)
+	require.Len(t, first, 3)
+	require.Equal(t, "content_block_start", first[1].Type)
+	assert.Equal(t, "call_b", first[1].ContentBlock.Id)
+	assert.Equal(t, 0, first[1].GetIndex())
+	assert.Equal(t, `{}`, *first[2].Delta.PartialJson)
+
+	info.SendResponseCount++
+	next := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+			ToolCalls: []dto.ToolCallResponse{
+				{Index: ptr(0), Function: dto.FunctionResponse{Name: "first", Arguments: `1}`}},
+			},
+		}}},
+	}, info)
+	require.Len(t, next, 2)
+	require.Equal(t, "content_block_start", next[0].Type)
+	assert.Equal(t, "call_a", next[0].ContentBlock.Id)
+	assert.Equal(t, 1, next[0].GetIndex())
+	assert.Equal(t, 1, next[1].GetIndex())
+	assert.Equal(t, `{"key":1}`, *next[1].Delta.PartialJson)
+}
+
 func TestStreamResponseOpenAI2ClaudeUsageSnapshotsDoNotEndMessage(t *testing.T) {
 	info := &convmeta.Values{SendResponseCount: 1}
 	start := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{

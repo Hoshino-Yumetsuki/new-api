@@ -100,30 +100,32 @@ func (s *ResponsesToClaudeStreamState) ConvertChunk(event *dto.ResponsesStreamRe
 		delta := event.Delta
 		snapshot := event.Type == responsesEventFunctionArgsDone || event.Type == responsesEventCustomToolInputDone
 		if snapshot {
+			if block.Name == "" {
+				block.Name = strings.TrimSpace(event.Name)
+			}
 			if input := responsesToolInputDone(event); input != nil {
 				delta = *input
 			}
 		}
 		return s.updateTool(block, delta, snapshot, estimatedInputTokens), s.Usage, nil
 	case responsesEventCompleted, responsesEventDone, responsesEventIncomplete:
-		response := event.Response
-		if event.Type == responsesEventIncomplete {
-			response = ensureIncompleteResponse(response)
-		}
-		return s.finish(response, estimatedInputTokens), s.Usage, nil
-	case responsesEventFailed, responsesEventError:
-		message := strings.TrimSpace(event.Message)
-		if message == "" {
-			message = event.Type
-		}
-		return nil, s.Usage, fmt.Errorf("responses stream error: %s", message)
+		return s.finish(responsesTerminalResponse(event), estimatedInputTokens), s.Usage, nil
+	case responsesEventFailed, responsesEventError, responsesEventLegacyError:
+		s.done = true
+		return nil, s.Usage, responsesStreamError(event)
 	}
 	kind, index, text, snapshot := responsesEventTextPart(event)
 	if kind == "" {
 		return nil, s.Usage, nil
 	}
 	item := s.items.ensureItem(event, kind)
+	if !acceptsResponsesReasoning(&item.reasoningSource, responsesReasoningEventSource(event.Type), text) {
+		return nil, s.Usage, nil
+	}
 	if event.Type == responsesEventOutputTextAnnotationAdded {
+		if len(event.Annotation) == 0 {
+			return nil, s.Usage, nil
+		}
 		var annotation any
 		if err := kitutil.Unmarshal(event.Annotation, &annotation); err != nil {
 			return nil, s.Usage, fmt.Errorf("invalid Responses stream annotation: %w", err)
@@ -131,7 +133,12 @@ func (s *ResponsesToClaudeStreamState) ConvertChunk(event *dto.ResponsesStreamRe
 		block := s.ensureBlock(item, "text", index)
 		return s.appendAnnotations(block, []any{annotation}, estimatedInputTokens, false), s.Usage, nil
 	}
-	return s.updateText(item, index, text, snapshot, estimatedInputTokens), s.Usage, nil
+	responses := s.updateText(item, index, text, snapshot, estimatedInputTokens)
+	if event.Type == responsesEventContentPartDone && len(event.Part.Annotations) > 0 {
+		block := s.ensureBlock(item, "text", index)
+		responses = append(responses, s.appendAnnotations(block, event.Part.Annotations, estimatedInputTokens, true)...)
+	}
+	return responses, s.Usage, nil
 }
 
 func (s *ResponsesToClaudeStreamState) Finalize(estimatedInputTokens int) ([]*dto.ClaudeResponse, error) {
@@ -161,18 +168,18 @@ func (s *ResponsesToClaudeStreamState) ensureMessageStart(estimatedInputTokens i
 		return nil
 	}
 	s.sentMessageStart = true
-	inputTokens := estimatedInputTokens
-	if s.Usage != nil {
-		if usage := sharedclaude.UsageFromOpenAI(s.Usage); usage != nil {
-			inputTokens = usage.InputTokens
-		}
+	usage := sharedclaude.UsageFromOpenAI(s.Usage)
+	if usage == nil {
+		usage = &dto.ClaudeUsage{InputTokens: estimatedInputTokens}
+	} else {
+		usage.OutputTokens = 0
 	}
 	message := &dto.ClaudeMediaMessage{
 		Id:    s.ID,
 		Type:  "message",
 		Role:  "assistant",
 		Model: s.Model,
-		Usage: &dto.ClaudeUsage{InputTokens: inputTokens},
+		Usage: usage,
 	}
 	message.SetContent(make([]any, 0))
 	return []*dto.ClaudeResponse{{Type: "message_start", Message: message}}
@@ -226,6 +233,9 @@ func (s *ResponsesToClaudeStreamState) updateTool(block *responsesClaudeStreamBl
 	if snapshot {
 		if suffix, ok := strings.CutPrefix(input, block.Value.String()); ok {
 			block.Value.WriteString(suffix)
+		} else if !block.Started && input != "" {
+			block.Value.Reset()
+			block.Value.WriteString(input)
 		}
 	} else {
 		block.Value.WriteString(input)
@@ -346,7 +356,7 @@ func (s *ResponsesToClaudeStreamState) applyOutputItem(event *dto.ResponsesStrea
 	case isResponsesTextOutput(out):
 		item := s.items.ensureItem(event, out.Type)
 		hasReasoning := false
-		for i, part := range responsesOutputTextParts(out) {
+		for i, part := range responsesStreamOutputParts(out, &item.reasoningSource) {
 			responses = append(responses, s.updateText(item, i, part.Text, true, estimatedInputTokens)...)
 			if out.Type == responsesOutputTypeReasoning {
 				hasReasoning = hasReasoning || part.Text != ""
@@ -407,7 +417,9 @@ func (s *ResponsesToClaudeStreamState) finish(response *dto.OpenAIResponsesRespo
 	}
 	for _, block := range s.blocks {
 		if block.Kind == "tool_use" && !block.Started {
-			block.CallID = block.ItemID
+			if block.CallID == "" {
+				block.CallID = block.ItemID
+			}
 			responses = append(responses, s.flushBlock(block, estimatedInputTokens)...)
 		}
 		responses = append(responses, s.stopBlock(block, estimatedInputTokens)...)

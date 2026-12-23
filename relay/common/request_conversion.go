@@ -1,6 +1,10 @@
 package common
 
 import (
+	"encoding/json"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -20,4 +24,19 @@ func AppendRequestConversionFromRequest(info *RelayInfo, req any) {
 		return
 	}
 	info.AppendRequestConversion(format)
+	if format != types.RelayFormatOpenAIResponses || info.RelayFormat == format || info.WebSearchBillingKey != "" {
+		return
+	}
+	// Converted requests skip GenRelayInfoResponses. Use the declared search
+	// variant for actual calls without counting a declaration as a call.
+	var tools json.RawMessage
+	switch r := req.(type) {
+	case *dto.OpenAIResponsesRequest:
+		tools = r.Tools
+	case dto.OpenAIResponsesRequest:
+		tools = r.Tools
+	}
+	if len(tools) > 0 && ojson.GetBytesNoCopy(tools, `#(type=="web_search")`).Exists() && !ojson.GetBytesNoCopy(tools, `#(type=="web_search_preview")`).Exists() {
+		info.WebSearchBillingKey = dto.BuildInToolWebSearch
+	}
 }

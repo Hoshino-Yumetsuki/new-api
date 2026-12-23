@@ -317,6 +317,47 @@ func TestConvertedResponsesFailures(t *testing.T) {
 	})
 }
 
+func TestConvertedResponsesPreserveToolUsage(t *testing.T) {
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+	const search = `{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"go"}}`
+	const reply = `{"id":"resp_1","status":"completed","output":[` + search + `,{"type":"file_search_call","id":"fs_1","status":"completed"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":5},"output_tokens":4,"total_tokens":11}}`
+	const events = `data: {"type":"response.output_item.done","output_index":0,"item":` + search + "}\n\n" + `data: {"type":"response.completed","response":` + reply + "}\n\n"
+	for _, tc := range []struct {
+		name, contentType, body string
+		stream                  bool
+	}{
+		{"JSON", "application/json", reply, false},
+		{"JSON for streaming client", "application/json", reply, true},
+		{"buffered", "Text/Event-Stream; charset=utf-8", events, false},
+		{"stream", "text/event-stream", events, true},
+		{"implicit SSE", "", events, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, resp, info := newResponsesChatTestContext(t, tc.body, tc.stream)
+			resp.Header.Set("Content-Type", tc.contentType)
+			usage, apiErr := OaiResponsesToChatHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 5, usage.PromptTokensDetails.CachedTokens)
+			require.NotNil(t, info.ResponsesUsageInfo)
+			for _, key := range []string{dto.BuildInToolWebSearchPreview, dto.BuildInToolFileSearch} {
+				require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, key)
+				assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[key].CallCount, key)
+			}
+			if tc.stream {
+				assert.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+				assert.Contains(t, w.Body.String(), `"content":"ok"`)
+				assert.Contains(t, w.Body.String(), "data: [DONE]\n\n")
+			} else {
+				assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+				assert.Contains(t, w.Body.String(), `"content":"ok"`)
+			}
+		})
+	}
+}
+
 func TestOaiResponsesToChatBufferedStreamHandlerReturnsJSONFromSSE(t *testing.T) {
 	oldMode := gin.Mode()
 	gin.SetMode(gin.TestMode)

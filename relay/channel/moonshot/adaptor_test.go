@@ -70,24 +70,35 @@ func TestConvertOpenAIRequestOtherMoonshotModelKeepsTemperature(t *testing.T) {
 	require.Equal(t, 0.7, *convertedRequest.Temperature)
 }
 
-// Kimi serves OpenAI Responses natively (kimi-k3); the body is forwarded
-// unchanged and other models are rejected by the upstream.
 func TestResponsesRequestPassesThroughToV1Responses(t *testing.T) {
-	const body = `{"model":"kimi-k3","input":"Latest Go release?","tools":[{"type":"web_search"}],"stream":false}`
-	info := &relaycommon.RelayInfo{
-		RelayMode:   relayconstant.RelayModeResponses,
-		RelayFormat: types.RelayFormatOpenAIResponses,
-		ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://api.moonshot.invalid", UpstreamModelName: "kimi-k3"},
-	}
-	url, err := (&Adaptor{}).GetRequestURL(info)
-	require.NoError(t, err)
-	assert.Equal(t, "https://api.moonshot.invalid/v1/responses", url)
+	for _, tc := range []struct {
+		name, baseURL, wantURL, model string
+		format                        types.RelayFormat
+	}{
+		{"public Responses", "https://api.moonshot.invalid", "https://api.moonshot.invalid/v1/responses", "kimi-k3", types.RelayFormatOpenAIResponses},
+		{"Messages to public Responses", "https://api.moonshot.invalid", "https://api.moonshot.invalid/v1/responses", "kimi-k3", types.RelayFormatClaude},
+		{"Chat to Coding Plan Responses", "kimi-coding-plan", "https://api.kimi.com/coding/v1/responses", "k3", types.RelayFormatOpenAI},
+		{"Messages to Coding Plan Responses", "kimi-coding-plan", "https://api.kimi.com/coding/v1/responses", "k3", types.RelayFormatClaude},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"` + tc.model + `","input":"Latest Go release?","tools":[{"type":"web_search"}],"stream":false}`
+			info := &relaycommon.RelayInfo{
+				RelayMode:   relayconstant.RelayModeResponses,
+				RelayFormat: tc.format,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: tc.baseURL, UpstreamModelName: tc.model},
+			}
+			adaptor := &Adaptor{}
+			url, err := adaptor.GetRequestURL(info)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantURL, url)
 
-	var request dto.OpenAIResponsesRequest
-	require.NoError(t, common.UnmarshalJsonStr(body, &request))
-	converted, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(nil, info, request)
-	require.NoError(t, err)
-	wire, err := common.Marshal(converted)
-	require.NoError(t, err)
-	assert.JSONEq(t, body, string(wire))
+			var request dto.OpenAIResponsesRequest
+			require.NoError(t, common.UnmarshalJsonStr(body, &request))
+			converted, err := adaptor.ConvertOpenAIResponsesRequest(nil, info, request)
+			require.NoError(t, err)
+			wire, err := common.Marshal(converted)
+			require.NoError(t, err)
+			assert.JSONEq(t, body, string(wire))
+		})
+	}
 }

@@ -1221,6 +1221,7 @@ test('model discovery reports failures inline and allows an empty result to fall
 test('quick options and detailed settings share changes across tabs and save the same configuration', async () => {
   editingChannel.setting = JSON.stringify({
     pass_through_body_enabled: true,
+    prefer_responses: true,
     responses_websocket_enabled: true,
   })
   editingChannel.settings = JSON.stringify({
@@ -1238,6 +1239,7 @@ test('quick options and detailed settings share changes across tabs and save the
   for (const name of [
     'Pass Through Body',
     'Detect model updates',
+    'Prefer Responses',
     'Responses WebSocket',
   ]) {
     const toggle = quick.getByRole('switch', { name })
@@ -1251,6 +1253,9 @@ test('quick options and detailed settings share changes across tabs and save the
   await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
   expect(
     screen.getByRole('switch', { name: 'Enable Responses WebSocket' })
+  ).not.toBeChecked()
+  expect(
+    screen.getByRole('switch', { name: 'Prefer Responses' })
   ).not.toBeChecked()
   const passthrough = screen.getByRole('switch', { name: 'Pass Through Body' })
   expect(passthrough).not.toBeChecked()
@@ -1302,6 +1307,7 @@ test('quick options and detailed settings share changes across tabs and save the
   expect(payload.auto_ban).toBe(0)
   expect(JSON.parse(payload.setting)).toMatchObject({
     pass_through_body_enabled: true,
+    prefer_responses: false,
     responses_websocket_enabled: false,
   })
   expect(JSON.parse(payload.settings)).toMatchObject({
@@ -1411,7 +1417,13 @@ test('quick options show only applicable shortcuts when the provider changes', a
   render(<ConfigurationHarness />)
   await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
   let quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(6)
+  expect(quick.getAllByRole('switch')).toHaveLength(7)
+  const preferResponses = quick.getByRole('switch', {
+    name: 'Prefer Responses',
+  })
+  expect(preferResponses).not.toBeChecked()
+  await user.click(preferResponses)
+  expect(preferResponses).toBeChecked()
   expect(
     quick.queryByRole('switch', { name: 'Force Format' })
   ).not.toBeInTheDocument()
@@ -1434,6 +1446,23 @@ test('quick options show only applicable shortcuts when the provider changes', a
     quick.queryByRole('switch', { name: 'Responses WebSocket' })
   ).not.toBeInTheDocument()
   expect(quick.getByRole('switch', { name: 'Pass Through Body' })).toBeChecked()
+  expect(
+    quick.queryByRole('switch', { name: 'Prefer Responses' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  expect(
+    screen.queryByRole('switch', { name: 'Prefer Responses' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
+
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
+  quick = within(screen.getByRole('group', { name: 'Quick options' }))
+  const resetPreference = quick.getByRole('switch', {
+    name: 'Prefer Responses',
+  })
+  expect(resetPreference).not.toBeChecked()
+  await user.click(resetPreference)
 
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: /Video A/ }))
@@ -1442,6 +1471,13 @@ test('quick options show only applicable shortcuts when the provider changes', a
   expect(
     quick.getByRole('switch', { name: 'Auto-disable channel' })
   ).toBeChecked()
+
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
+  quick = within(screen.getByRole('group', { name: 'Quick options' }))
+  expect(
+    quick.getByRole('switch', { name: 'Prefer Responses' })
+  ).not.toBeChecked()
 })
 
 test('editing opens the shared configuration and omits an unchanged key on update', async () => {
@@ -1806,7 +1842,7 @@ test('configuration from fields unsupported by the selected provider stays unmar
     ...editingChannel,
     type: 61,
     setting:
-      '{"task_plugin_key":"video-a","force_format":true,"responses_websocket_enabled":true}',
+      '{"task_plugin_key":"video-a","force_format":true,"prefer_responses":true,"responses_websocket_enabled":true}',
     settings:
       '{"allow_speed":true,"allow_service_tier":true,"upstream_model_update_check_enabled":true,"ollama_openai_chat":true}',
   }
@@ -1823,6 +1859,39 @@ test('configuration from fields unsupported by the selected provider stays unmar
       name: 'Use OpenAI-compatible Ollama chat API',
     })
   ).not.toBeInTheDocument()
+})
+
+test('creating an OpenAI channel with Prefer Responses saves it without enabling body pass-through', async () => {
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
+  fireEvent.change(screen.getByLabelText('API Key *'), {
+    target: { value: 'secret' },
+  })
+  await user.type(
+    screen.getByRole('combobox', { name: 'Select models or add custom ones' }),
+    'custom-model,'
+  )
+  await user.keyboard('{Escape}')
+  const requestTab = screen.getByRole('tab', { name: /Request & Response/ })
+  await user.click(requestTab)
+  const toggle = within(
+    screen.getByRole('group', { name: 'Request processing' })
+  ).getByRole('switch', { name: 'Prefer Responses' })
+  expect(toggle).not.toBeChecked()
+  expect(requestTab).not.toHaveAccessibleName(/Configured/)
+  await user.click(toggle)
+  expect(requestTab).toHaveAccessibleName(/Configured/)
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+  await waitFor(() => expect(post).toHaveBeenCalled())
+  const payload = post.mock.calls[0]?.[1] as { channel: { setting: string } }
+  expect(JSON.parse(payload.channel.setting)).toMatchObject({
+    prefer_responses: true,
+    pass_through_body_enabled: false,
+  })
 })
 
 test('an Ollama channel marks a saved OpenAI-compatible chat setting in Request & Response and saves the toggled value', async () => {
@@ -2262,6 +2331,7 @@ test('an operator without sensitive write permission can discover saved models a
   for (const name of [
     'Pass Through Body',
     'Detect model updates',
+    'Prefer Responses',
     'Responses WebSocket',
   ]) {
     const toggle = quick.getByRole('switch', { name })
@@ -3002,7 +3072,13 @@ test('on wide screens the quick options move into the header as a compact toggle
   await screen.findByDisplayValue('Existing channel')
   const quick = screen.getByRole('group', { name: 'Quick options' })
   expect(quick.closest('[data-slot="sheet-header"]')).not.toBeNull()
-  expect(within(quick).getAllByRole('switch')).toHaveLength(6)
+  expect(within(quick).getAllByRole('switch')).toHaveLength(7)
+  const preferResponses = within(quick).getByRole('switch', {
+    name: 'Prefer Responses',
+  })
+  expect(preferResponses).not.toBeChecked()
+  await user.click(preferResponses)
+  expect(preferResponses).toBeChecked()
   // Second header row: status badge and description on the left, toggles right.
   const statusRow = quick.parentElement
   if (!statusRow) throw new Error('status row missing')
@@ -3033,6 +3109,12 @@ test('on wide screens the quick options move into the header as a compact toggle
   const all = screen.getAllByRole('switch', { name: 'Pass Through Body' })
   expect(all).toHaveLength(2)
   for (const toggle of all) expect(toggle).toBeChecked()
+  expect(
+    within(screen.getByRole('group', { name: 'Request processing' })).getByRole(
+      'switch',
+      { name: 'Prefer Responses' }
+    )
+  ).toBeChecked()
 })
 
 test('header passthrough quick option confirms before writing the wildcard rule and clears it without asking', async () => {

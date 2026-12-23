@@ -242,9 +242,20 @@ func executeRequestSpec(c context.Context, info convmeta.Meta, from types.RelayF
 	return executeRequestSteps(c, info, from, target, request, spec.ID, spec.Quality, steps)
 }
 
+type requestTargetKey struct{}
+
 func executeRequestSteps(c context.Context, info convmeta.Meta, from types.RelayFormat, target types.RelayFormat, request any, converter string, quality RequestConverterQuality, specs []RequestConverterSpec) (*RequestResult, error) {
 	c, diagnosticCollector := convdiag.WithCollector(c)
-	current, tools, err := toolconv.ExtractRequest(from, target, request)
+	if len(specs) > 1 && target == types.RelayFormatOpenAIResponses {
+		// An intermediate DTO can carry media the final protocol accepts even
+		// when it cannot be serialized on the intermediate protocol's wire.
+		c = context.WithValue(c, requestTargetKey{}, target)
+	}
+	firstTarget := target
+	if len(specs) > 0 {
+		firstTarget = specs[0].To
+	}
+	current, tools, err := toolconv.ExtractRequest(from, firstTarget, request)
 	if err != nil {
 		return nil, err
 	}
@@ -269,6 +280,18 @@ func executeRequestSteps(c context.Context, info convmeta.Meta, from types.Relay
 		state, model, path = out.ReasoningConversion, out.Model, "reasoning.effort"
 		if out.Reasoning != nil {
 			sent = out.Reasoning.Effort
+		}
+		// Cross-protocol requests can carry sampling defaults that reasoning
+		// models reject. Direct Responses requests keep their native fields.
+		capabilities := dto.GetOpenAIChatCapabilities(model, sent)
+		if !capabilities.SupportsTemperature {
+			out.Temperature = nil
+		}
+		if !capabilities.SupportsTopP {
+			out.TopP = nil
+		}
+		if !capabilities.SupportsLogProbs {
+			out.TopLogProbs = nil
 		}
 	}
 	if wanted := reasoning.EffectiveEffort(reasoning.IntentFromState(state)); wanted != "" {
@@ -508,7 +531,11 @@ func convertGeminiRequestToOpenAI(c context.Context, info convmeta.Meta, request
 	if geminiRequest == nil {
 		return nil, fmt.Errorf("expected Gemini generateContent request, got %T", request)
 	}
-	return geminichat.GeminiGenerateContentRequestToOpenAIChat(c, geminiRequest, info)
+	var target types.RelayFormat
+	if c != nil {
+		target, _ = c.Value(requestTargetKey{}).(types.RelayFormat)
+	}
+	return geminichat.GeminiGenerateContentRequestToOpenAIChat(c, geminiRequest, info, target == types.RelayFormatOpenAIResponses)
 }
 
 func convertOpenAIRequestToGemini(c context.Context, info convmeta.Meta, request any) (any, error) {

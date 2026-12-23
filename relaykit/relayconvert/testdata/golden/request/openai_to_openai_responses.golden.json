@@ -16,10 +16,6 @@
       "role": "user"
     },
     {
-      "content": "",
-      "role": "assistant"
-    },
-    {
       "arguments": "{\"city\":\"Paris\"}",
       "call_id": "call_abc",
       "name": "get_weather",
@@ -54,6 +50,7 @@
           "city"
         ]
       },
+      "strict": false,
       "type": "function"
     }
   ]

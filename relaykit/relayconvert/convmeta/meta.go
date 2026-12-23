@@ -73,11 +73,9 @@ type ClaudeConvertInfo struct {
 	FinishReason     string
 	Done             bool
 
-	ToolCallBaseIndex      int
-	ToolCallMaxIndexOffset int
-	ToolCalls              []*ClaudeStreamToolCall
-	ToolCallByIndex        map[int]*ClaudeStreamToolCall
-	ToolCallByID           map[string]*ClaudeStreamToolCall
+	ToolCalls       []*ClaudeStreamToolCall
+	ToolCallByIndex map[int]*ClaudeStreamToolCall
+	ToolCallByID    map[string]*ClaudeStreamToolCall
 }
 
 // ClaudeStreamToolCall tracks one OpenAI tool_calls entry while it is encoded
@@ -86,7 +84,6 @@ type ClaudeConvertInfo struct {
 type ClaudeStreamToolCall struct {
 	BlockIndex       int
 	ID               string
-	Name             string
 	PendingArguments string
 	Started          bool
 }

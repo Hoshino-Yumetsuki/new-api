@@ -63,24 +63,6 @@
       "choices": [
         {
           "delta": {
-            "content": ""
-          },
-          "logprobs": null,
-          "finish_reason": null,
-          "index": 0
-        }
-      ],
-      "usage": null
-    },
-    {
-      "id": "",
-      "object": "chat.completion.chunk",
-      "created": 0,
-      "model": "",
-      "system_fingerprint": null,
-      "choices": [
-        {
-          "delta": {
             "content": "Hello world"
           },
           "logprobs": null,

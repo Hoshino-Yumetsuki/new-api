@@ -35,6 +35,7 @@ type chatToGeminiStreamTool struct {
 	ID        string
 	Name      string
 	Arguments strings.Builder
+	Custom    bool
 	Emitted   bool
 }
 
@@ -57,16 +58,7 @@ func ResponseOpenAI2Gemini(openAIResponse *dto.OpenAITextResponse, info convmeta
 	geminiResponse := &dto.GeminiChatResponse{
 		Candidates:       make([]dto.GeminiChatCandidate, 0, len(openAIResponse.Choices)),
 		HasUsageMetadata: true,
-		UsageMetadata: dto.GeminiUsageMetadata{
-			PromptTokenCount:        openAIResponse.PromptTokens,
-			CandidatesTokenCount:    openAIResponse.CompletionTokens,
-			TotalTokenCount:         totalTokens,
-			CachedContentTokenCount: geminiCachedContentTokenCount(&openAIResponse.Usage),
-			BillingUsage:            openAIBillingUsageFromUsage(&openAIResponse.Usage),
-		},
-	}
-	if metadata, ok := geminiBillingMetadataFromOpenAIUsage(&openAIResponse.Usage); ok {
-		geminiResponse.UsageMetadata = metadata
+		UsageMetadata:    geminiUsageFromOpenAI(&openAIResponse.Usage, totalTokens),
 	}
 
 	for _, choice := range openAIResponse.Choices {
@@ -75,20 +67,7 @@ func ResponseOpenAI2Gemini(openAIResponse *dto.OpenAITextResponse, info convmeta
 			SafetyRatings: []dto.GeminiChatSafetyRating{},
 		}
 
-		// 设置结束原因
-		var finishReason string
-		switch choice.FinishReason {
-		case "stop":
-			finishReason = "STOP"
-		case "length":
-			finishReason = "MAX_TOKENS"
-		case "content_filter":
-			finishReason = "SAFETY"
-		case "tool_calls":
-			finishReason = "STOP"
-		default:
-			finishReason = "STOP"
-		}
+		finishReason := geminiFinishReason(choice.FinishReason)
 		candidate.FinishReason = &finishReason
 
 		// 转换消息内容
@@ -97,6 +76,9 @@ func ResponseOpenAI2Gemini(openAIResponse *dto.OpenAITextResponse, info convmeta
 			Parts: make([]dto.GeminiPart, 0),
 		}
 
+		if thought := choice.Message.GetReasoningContent(); thought != "" {
+			content.Parts = append(content.Parts, dto.GeminiPart{Text: thought, Thought: true})
+		}
 		textContent := choice.Message.StringContent()
 		if textContent != "" {
 			part := dto.GeminiPart{
@@ -105,16 +87,12 @@ func ResponseOpenAI2Gemini(openAIResponse *dto.OpenAITextResponse, info convmeta
 			content.Parts = append(content.Parts, part)
 		}
 
-		toolCalls := choice.Message.ParseToolCalls()
+		var toolCalls []dto.ToolCallResponse
+		if len(choice.Message.ToolCalls) > 0 {
+			_ = kitutil.Unmarshal(choice.Message.ToolCalls, &toolCalls)
+		}
 		for _, toolCall := range toolCalls {
-			part := dto.GeminiPart{
-				FunctionCall: &dto.FunctionCall{
-					ID:           toolCall.ID,
-					FunctionName: toolCall.Function.Name,
-					Arguments:    geminiFunctionArguments(toolCall.Function.Arguments),
-				},
-			}
-			content.Parts = append(content.Parts, part)
+			content.Parts = append(content.Parts, geminiChatToolPart(toolCall))
 		}
 
 		candidate.Content = content
@@ -158,14 +136,7 @@ func StreamResponseOpenAI2Gemini(openAIResponse *dto.ChatCompletionsStreamRespon
 	}
 
 	if openAIResponse.Usage != nil {
-		geminiResponse.UsageMetadata.PromptTokenCount = openAIResponse.Usage.PromptTokens
-		geminiResponse.UsageMetadata.CandidatesTokenCount = openAIResponse.Usage.CompletionTokens
-		geminiResponse.UsageMetadata.TotalTokenCount = openAIResponse.Usage.TotalTokens
-		geminiResponse.UsageMetadata.CachedContentTokenCount = geminiCachedContentTokenCount(openAIResponse.Usage)
-		geminiResponse.UsageMetadata.BillingUsage = openAIBillingUsageFromUsage(openAIResponse.Usage)
-		if metadata, ok := geminiBillingMetadataFromOpenAIUsage(openAIResponse.Usage); ok {
-			geminiResponse.UsageMetadata = metadata
-		}
+		geminiResponse.UsageMetadata = geminiUsageFromOpenAI(openAIResponse.Usage, openAIResponse.Usage.TotalTokens)
 	}
 
 	for _, choice := range openAIResponse.Choices {
@@ -187,11 +158,7 @@ func StreamResponseOpenAI2Gemini(openAIResponse *dto.ChatCompletionsStreamRespon
 
 		content.Parts = appendGeminiChatDeltaText(content.Parts, choice.Delta)
 		for _, toolCall := range choice.Delta.ToolCalls {
-			content.Parts = append(content.Parts, dto.GeminiPart{FunctionCall: &dto.FunctionCall{
-				ID:           toolCall.ID,
-				FunctionName: toolCall.Function.Name,
-				Arguments:    geminiFunctionArguments(toolCall.Function.Arguments),
-			}})
+			content.Parts = append(content.Parts, geminiChatToolPart(toolCall))
 		}
 
 		candidate.Content = content
@@ -409,14 +376,16 @@ func (s *ChatToGeminiStreamState) appendToolCallDelta(choiceIndex int, toolCall 
 		tool.ID = incomingID
 		s.toolByID[chatToGeminiStreamToolIDKey{ChoiceIndex: choiceIndex, ID: incomingID}] = tool
 	}
-	incomingName := strings.TrimSpace(toolCall.Function.Name)
+	name, arguments := geminiChatToolInput(toolCall)
+	tool.Custom = tool.Custom || toolCall.Custom != nil
+	incomingName := strings.TrimSpace(name)
 	if incomingName != "" {
 		if tool.Name != "" && tool.Name != incomingName {
 			return fmt.Errorf("OpenAI chat choice %d tool-call index %d changed name from %q to %q", choiceIndex, toolIndex, tool.Name, incomingName)
 		}
 		tool.Name = incomingName
 	}
-	tool.Arguments.WriteString(toolCall.Function.Arguments)
+	tool.Arguments.WriteString(arguments)
 	return nil
 }
 
@@ -437,7 +406,7 @@ func (s *ChatToGeminiStreamState) finishChoice(choiceIndex int) ([]dto.GeminiPar
 		parts = append(parts, dto.GeminiPart{FunctionCall: &dto.FunctionCall{
 			ID:           tool.ID,
 			FunctionName: tool.Name,
-			Arguments:    geminiFunctionArguments(tool.Arguments.String()),
+			Arguments:    geminiFunctionArguments(tool.Arguments.String(), tool.Custom),
 		}})
 	}
 	for _, tool := range pending {
@@ -465,15 +434,23 @@ func newGeminiStreamResponse(candidates []dto.GeminiChatCandidate, usage *dto.Us
 	if usage == nil {
 		return response
 	}
-	response.UsageMetadata.PromptTokenCount = usage.PromptTokens
-	response.UsageMetadata.CandidatesTokenCount = usage.CompletionTokens
-	response.UsageMetadata.TotalTokenCount = usage.TotalTokens
-	response.UsageMetadata.CachedContentTokenCount = geminiCachedContentTokenCount(usage)
-	response.UsageMetadata.BillingUsage = openAIBillingUsageFromUsage(usage)
-	if metadata, ok := geminiBillingMetadataFromOpenAIUsage(usage); ok {
-		response.UsageMetadata = metadata
-	}
+	response.UsageMetadata = geminiUsageFromOpenAI(usage, usage.TotalTokens)
 	return response
+}
+
+func geminiUsageFromOpenAI(usage *dto.Usage, totalTokens int) dto.GeminiUsageMetadata {
+	if metadata, ok := geminiBillingMetadataFromOpenAIUsage(usage); ok {
+		return metadata
+	}
+	thoughts := min(max(usage.CompletionTokenDetails.ReasoningTokens, 0), max(usage.CompletionTokens, 0))
+	return dto.GeminiUsageMetadata{
+		PromptTokenCount:        usage.PromptTokens,
+		CandidatesTokenCount:    usage.CompletionTokens - thoughts,
+		ThoughtsTokenCount:      thoughts,
+		TotalTokenCount:         totalTokens,
+		CachedContentTokenCount: geminiCachedContentTokenCount(usage),
+		BillingUsage:            openAIBillingUsageFromUsage(usage),
+	}
 }
 
 // geminiCachedContentTokenCount returns the cache-read tokens included in the
@@ -493,7 +470,26 @@ func geminiCachedContentTokenCount(usage *dto.Usage) int {
 	return 0
 }
 
-func geminiFunctionArguments(raw string) map[string]any {
+func geminiChatToolInput(toolCall dto.ToolCallResponse) (name, arguments string) {
+	if toolCall.Custom != nil {
+		return toolCall.Custom.Name, toolCall.Custom.Input
+	}
+	return toolCall.Function.Name, toolCall.Function.Arguments
+}
+
+func geminiChatToolPart(toolCall dto.ToolCallResponse) dto.GeminiPart {
+	name, arguments := geminiChatToolInput(toolCall)
+	return dto.GeminiPart{FunctionCall: &dto.FunctionCall{
+		ID:           toolCall.ID,
+		FunctionName: name,
+		Arguments:    geminiFunctionArguments(arguments, toolCall.Custom != nil),
+	}}
+}
+
+func geminiFunctionArguments(raw string, custom bool) map[string]any {
+	if custom {
+		return map[string]any{convmeta.CustomToolInputArgument: raw}
+	}
 	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "null" {
 		return map[string]any{}
 	}

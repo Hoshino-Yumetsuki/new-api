@@ -76,13 +76,14 @@ func copyCodexSSEHeaders(c *gin.Context, resp *http.Response) {
 // completed an SSE line yet.
 type streamActivityReader struct {
 	io.Reader
+	start    time.Time
 	lastRead *atomic.Int64
 }
 
 func (r streamActivityReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if n > 0 {
-		r.lastRead.Store(time.Now().UnixNano())
+		r.lastRead.Store(int64(time.Since(r.start)))
 	}
 	return n, err
 }
@@ -229,11 +230,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
 
+	// Use elapsed monotonic time so clock adjustments cannot expire a live stream.
+	start := time.Now()
 	var upstreamLastRead atomic.Int64
-	upstreamLastRead.Store(time.Now().UnixNano())
 	var (
 		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
-		scanner     = NewStreamScanner(streamActivityReader{Reader: resp.Body, lastRead: &upstreamLastRead})
+		scanner     = NewStreamScanner(streamActivityReader{Reader: resp.Body, start: start, lastRead: &upstreamLastRead})
 		timer       = time.NewTimer(streamingTimeout)
 		pingTicker  *time.Ticker
 		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
@@ -455,8 +457,8 @@ streamLoop:
 	for {
 		select {
 		case <-timer.C:
-			lastRead := time.Unix(0, upstreamLastRead.Load())
-			if remaining := streamingTimeout - time.Since(lastRead); remaining > 0 {
+			idle := time.Since(start) - time.Duration(upstreamLastRead.Load())
+			if remaining := streamingTimeout - idle; remaining > 0 {
 				timer.Reset(remaining)
 				continue
 			}

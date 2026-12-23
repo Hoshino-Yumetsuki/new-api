@@ -146,6 +146,7 @@ import {
   CHANNEL_STATUS_LABELS,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
+  CHANNEL_TYPE_OPENAI,
   CHANNEL_TYPE_OPTIONS,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
@@ -336,6 +337,7 @@ const SENSITIVE_FORM_FIELDS = [
   'aws_api_type',
   'azure_responses_version',
   'force_format',
+  'prefer_responses',
   'thinking_to_content',
   'proxy',
   'http_protocol',
@@ -957,6 +959,9 @@ export function ChannelMutateDrawer({
           )?.label
           form.setValue('name', label ? t(label) : `#${target.type}`)
         }
+      }
+      if (target.kind !== 'builtin' || target.type !== CHANNEL_TYPE_OPENAI) {
+        form.setValue('prefer_responses', false, { shouldDirty: true })
       }
       setProviderTarget(target)
       setChoosingProvider(false)
@@ -2106,7 +2111,7 @@ export function ChannelMutateDrawer({
     />
   )
 
-  const formatFields = currentType === 1 && (
+  const formatFields = currentType === CHANNEL_TYPE_OPENAI && (
     <FormField
       control={form.control}
       name='force_format'
@@ -2125,6 +2130,35 @@ export function ChannelMutateDrawer({
               disabled={sensitiveLocked}
               checked={field.value}
               onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
+  const preferResponsesField = currentType === CHANNEL_TYPE_OPENAI && (
+    <FormField
+      control={form.control}
+      name='prefer_responses'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between gap-4 px-4 py-3'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('Prefer Responses')}</FormLabel>
+            <FormDescription>
+              {t(
+                'Send Messages and Chat Completions to the upstream Responses API, overriding the global JSON policy. When off, the global policy applies. Request body pass-through is unaffected.'
+              )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              checked={field.value === true}
+              onCheckedChange={field.onChange}
+              disabled={sensitiveLocked || isSubmitting}
+              onBlur={field.onBlur}
+              name={field.name}
+              ref={field.ref}
             />
           </FormControl>
         </FormItem>
@@ -5045,6 +5079,7 @@ export function ChannelMutateDrawer({
                   supported={responsesWebsocketSupported}
                   disabled={sensitiveLocked || isSubmitting}
                 />
+                {preferResponsesField}
                 {formatFields}
                 {ollamaOpenAIChatFields}
                 {thinkingFields}

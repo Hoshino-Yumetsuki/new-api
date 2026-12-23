@@ -81,44 +81,53 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		}
 	}
 
+	body, closer, apiErr := prepareResponsesBody(c, info, adaptor, request, false)
+	if apiErr != nil {
+		return nil, nil, nil, apiErr
+	}
+	return adaptor, body, closer, nil
+}
+
+func prepareResponsesBody(c *gin.Context, info *relaycommon.RelayInfo, adaptor relaychannel.Adaptor, request *dto.OpenAIResponsesRequest, outboundApplied bool) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
 	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 	if err != nil {
-		return nil, nil, nil, newConvertRequestFailedError(c, info, err)
+		return nil, nil, newConvertRequestFailedError(c, info, err)
 	}
 	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 	jsonData, err := common.Marshal(convertedRequest)
 	if err != nil {
-		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
 	if err != nil {
-		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	jsonData, apiErr := requestplugin.Outbound(c, info, jsonData)
-	if apiErr != nil {
-		return nil, nil, nil, apiErr
-	}
-	if len(info.ParamOverride) > 0 {
-		jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
-		if err != nil {
-			return nil, nil, nil, newAPIErrorFromParamOverride(err)
+	if !outboundApplied {
+		var apiErr *types.NewAPIError
+		jsonData, apiErr = requestplugin.Outbound(c, info, jsonData)
+		if apiErr != nil {
+			return nil, nil, apiErr
+		}
+		if len(info.ParamOverride) > 0 {
+			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
+			if err != nil {
+				return nil, nil, newAPIErrorFromParamOverride(err)
+			}
 		}
 	}
 	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
 		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)
 		if err != nil {
-			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
+			return nil, nil, newConvertRequestFailedError(c, info, err)
 		}
 	}
-	// egress reads the body as it is sent, after the channel finalized it.
-	if apiErr = requestplugin.Egress(c, info, jsonData); apiErr != nil {
-		return nil, nil, nil, apiErr
+	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+		return nil, nil, apiErr
 	}
-
 	logger.LogDebug(c, "requestBody: %s", jsonData)
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
-		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	return adaptor, body, closer, nil
+	return body, closer, nil
 }

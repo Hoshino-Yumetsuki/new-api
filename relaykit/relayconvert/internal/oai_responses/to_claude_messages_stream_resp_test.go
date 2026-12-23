@@ -38,7 +38,7 @@ func TestResponsesToClaudeStreamDoesNotRepeatBlocksFromDoneAndCompletedEvents(t 
 	}
 
 	events := []*dto.ResponsesStreamResponse{
-		{Type: responsesEventCreated, Response: &dto.OpenAIResponsesResponse{ID: "resp_1", Model: "gpt-test"}},
+		{Type: responsesEventCreated, Response: &dto.OpenAIResponsesResponse{ID: "resp_1", Model: "gpt-test", Usage: &dto.Usage{InputTokens: 11, InputTokensDetails: &dto.InputTokenDetails{CachedTokens: 8}}}},
 		{Type: responsesEventOutputItemAdded, OutputIndex: kitutil.GetPointer(0), ItemID: reasoningItem.ID, Item: &dto.ResponsesOutput{Type: reasoningItem.Type, ID: reasoningItem.ID}},
 		{Type: responsesEventReasoningSummaryDelta, OutputIndex: kitutil.GetPointer(0), ItemID: reasoningItem.ID, Delta: "plan"},
 		{Type: responsesEventReasoningSummaryDone, OutputIndex: kitutil.GetPointer(0), ItemID: reasoningItem.ID, Text: kitutil.GetPointer("plan")},
@@ -74,6 +74,10 @@ func TestResponsesToClaudeStreamDoesNotRepeatBlocksFromDoneAndCompletedEvents(t 
 	starts := responsesOfType(output, "content_block_start")
 	stops := responsesOfType(output, "content_block_stop")
 	require.Len(t, responsesOfType(output, "message_start"), 1)
+	startUsage := responsesOfType(output, "message_start")[0].Message.Usage
+	require.NotNil(t, startUsage)
+	assert.Equal(t, 3, startUsage.InputTokens)
+	assert.Equal(t, 8, startUsage.CacheReadInputTokens)
 	require.Len(t, starts, 3)
 	require.Len(t, stops, 3)
 	require.Len(t, responsesOfType(output, "message_delta"), 1)
@@ -138,6 +142,32 @@ func TestResponsesToClaudeStreamCompletesIndexedTextAndCustomTool(t *testing.T) 
 	var input map[string]any
 	require.NoError(t, kitutil.Unmarshal([]byte(joinedClaudeDeltas(output, "input_json_delta")), &input))
 	assert.Equal(t, map[string]any{"input": customInput}, input)
+
+	messageResponse, _, err := ResponsesResponseToClaudeMessagesResponse(response)
+	require.NoError(t, err)
+	require.Len(t, messageResponse.Content, 4)
+	assert.Equal(t, "call", messageResponse.Content[3].Id)
+	assert.Equal(t, "edit", messageResponse.Content[3].Name)
+	assert.Equal(t, input, messageResponse.Content[3].Input)
+}
+
+func TestResponsesToClaudeToolArgumentsKeepPrecisionAcrossTransports(t *testing.T) {
+	const arguments = `{"z":9007199254740993,"a":[0.123456789012345678901]}`
+	encoded, err := kitutil.Marshal(arguments)
+	require.NoError(t, err)
+	response := &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{{
+		Type: "function_call", CallId: "call_1", Name: "lookup", Arguments: encoded,
+	}}}
+	message, _, err := ResponsesResponseToClaudeMessagesResponse(response)
+	require.NoError(t, err)
+	require.Len(t, message.Content, 1)
+	input, err := kitutil.Marshal(message.Content[0].Input)
+	require.NoError(t, err)
+	assert.Equal(t, arguments, string(input))
+	state := NewResponsesToClaudeStreamState("msg", "test")
+	events, _, err := state.ConvertChunk(&dto.ResponsesStreamResponse{Type: responsesEventCompleted, Response: response}, 0)
+	require.NoError(t, err)
+	assert.Equal(t, arguments, joinedClaudeDeltas(events, "input_json_delta"))
 }
 
 func TestClaudeToolCallKeepsLateCallID(t *testing.T) {
@@ -146,12 +176,15 @@ func TestClaudeToolCallKeepsLateCallID(t *testing.T) {
 	event := dto.ResponsesStreamResponse{Type: responsesEventOutputItemAdded, Item: &item, OutputIndex: intPointer(0)}
 	start, _, err := state.ConvertChunk(&event, 0)
 	require.NoError(t, err)
-	args, _, err := state.ConvertChunk(&dto.ResponsesStreamResponse{Type: responsesEventFunctionArgsDelta, ItemID: item.ID, Delta: `{"q":1}`}, 0)
+	args, _, err := state.ConvertChunk(&dto.ResponsesStreamResponse{Type: responsesEventFunctionArgsDelta, ItemID: item.ID, Delta: `{"q":0}`}, 0)
+	require.NoError(t, err)
+	arguments := `{"q":1}`
+	argsDone, _, err := state.ConvertChunk(&dto.ResponsesStreamResponse{Type: responsesEventFunctionArgsDone, ItemID: item.ID, Arguments: &arguments}, 0)
 	require.NoError(t, err)
 	event.Type = responsesEventOutputItemDone
 	done, _, err := state.ConvertChunk(&event, 0)
 	require.NoError(t, err)
-	all := append(append(start, args...), done...)
+	all := append(append(append(start, args...), argsDone...), done...)
 	assert.Empty(t, responsesOfType(all, "content_block_start"))
 	item.CallId = "call_1"
 	end, _, err := state.ConvertChunk(&dto.ResponsesStreamResponse{

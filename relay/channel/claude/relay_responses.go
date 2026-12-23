@@ -83,6 +83,8 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 		if writeErr = stream.sendResponsesResults(c, results); writeErr != nil {
 			sr.Stop(writeErr)
+		} else if claudeResponse.Type == "message_stop" {
+			sr.Done()
 		}
 	})
 	info.StreamStatus.RequireTerminal()

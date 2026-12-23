@@ -191,6 +191,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			sr.Stop(streamErr)
 			return
 		}
+		// Converted Messages streams must not turn this provider extension
+		// into a successful stop, even if the same frame has a final delta.
+		failedFinish := info.RelayFormat == types.RelayFormatClaude && chunk.IsFinished() && *chunk.Choices[0].FinishReason == "error"
+		if failedFinish {
+			chunk.Choices[0].FinishReason = nil
+		}
 		info.ObserveResponseModel(chunk.Model)
 		observeStreamChoices(info, chunk, seenStreamToolCalls, &streamFunctionCallNames)
 		if chunk.Id != "" {
@@ -267,13 +273,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if !hasOutput {
 			if info.RelayFormat == types.RelayFormatClaude {
 				state := info.ClaudeConvertInfo
-				hasOutput = state.LastMessagesType == relaycommon.LastMessageTypeText || state.LastMessagesType == relaycommon.LastMessageTypeThinking
-				for _, tool := range state.ToolCalls {
-					hasOutput = hasOutput || tool.Started
-				}
+				hasOutput = state.LastMessagesType == relaycommon.LastMessageTypeText || state.LastMessagesType == relaycommon.LastMessageTypeThinking || len(state.ToolCalls) > 0
 			} else {
 				hasOutput = accounting.text.Len() > 0 || hasOpenAIStreamOutput(data)
 			}
+		}
+		if failedFinish {
+			streamErr = types.NewOpenAIError(fmt.Errorf("%s", i18n.T(c, i18n.MsgRelayUpstreamStreamInterrupted)), types.ErrorCodeBadResponse, http.StatusBadGateway)
+			sr.Stop(streamErr)
 		}
 	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 
@@ -302,7 +309,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		case !status.IsNormalEnd() || (status.EndReason == relaycommon.StreamEndReasonEOF && finishReason == ""):
 			streamErr = types.NewOpenAIError(fmt.Errorf("%s", i18n.T(c, i18n.MsgRelayUpstreamStreamInterrupted)), types.ErrorCodeBadResponse, http.StatusBadGateway)
-		case info.RelayFormat == types.RelayFormatClaude && !hasOutput && !info.PerformanceBusinessRejection && len(streamFunctionCallNames) == 0:
+		case info.RelayFormat == types.RelayFormatClaude && !hasOutput && !info.PerformanceBusinessRejection:
 			streamErr = types.NewOpenAIError(fmt.Errorf("%s", i18n.T(c, i18n.MsgRelayUpstreamNoOutput)), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
 		}
 		if streamErr != nil {

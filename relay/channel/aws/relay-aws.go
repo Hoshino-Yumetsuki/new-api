@@ -310,10 +310,15 @@ streamLoop:
 			if streamErr != nil {
 				break streamLoop
 			}
+			if info.RelayFormat == types.RelayFormatOpenAI && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+				break streamLoop
+			}
 		}
 	}
 
 	switch {
+	case info.RelayFormat == types.RelayFormatOpenAI && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted):
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	case requestContext.Err() != nil:
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, requestContext.Err())
 	case streamErr != nil:

@@ -40,6 +40,8 @@ type Options struct {
 }
 
 type ClaudeOptions struct {
+	// SessionID is the client's conversation identifier, not a per-turn request ID.
+	SessionID string
 	// ThinkingAdapterEnabled is the host thinking-suffix adapter toggle. The
 	// host passes it to reasoning.ParseClaudeModelSuffix, so -thinking,
 	// -nothinking, -thinking-<budget>, and effort tails such as -high on

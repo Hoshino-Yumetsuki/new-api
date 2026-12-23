@@ -72,6 +72,28 @@ func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 	}
 }
 
+func TestResponsesUsageAccumulatorReconcilesPartialToolSnapshots(t *testing.T) {
+	info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
+	accumulator := NewResponsesUsageAccumulator(info)
+	index := 0
+	accumulator.Observe(&dto.ResponsesStreamResponse{Type: dto.ResponsesOutputTypeItemDone, OutputIndex: &index,
+		Item: &dto.ResponsesOutput{Type: dto.BuildInCallWebSearchCall}}, nil)
+	accumulator.Observe(&dto.ResponsesStreamResponse{Type: dto.ResponsesOutputTypeItemDone, ItemID: "event-1",
+		Item: &dto.ResponsesOutput{Type: dto.BuildInCallFileSearchCall, ID: "item-1", CallId: "call-1"}}, nil)
+	accumulator.Observe(&dto.ResponsesStreamResponse{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{
+		Output: []dto.ResponsesOutput{
+			{Type: dto.BuildInCallFileSearchCall, ID: "item-2"},
+			{Type: dto.BuildInCallFileSearchCall, ID: "event-1"},
+		},
+	}}, nil)
+	accumulator.Finish()
+	tools := info.ResponsesUsageInfo.BuiltInTools
+	require.Contains(t, tools, dto.BuildInToolWebSearchPreview)
+	require.Contains(t, tools, dto.BuildInToolFileSearch)
+	assert.Equal(t, 1, tools[dto.BuildInToolWebSearchPreview].CallCount)
+	assert.Equal(t, 2, tools[dto.BuildInToolFileSearch].CallCount)
+}
+
 func TestResponsesUsageAccumulatorInterruptedTextFallback(t *testing.T) {
 	for _, withUsage := range []bool{false, true} {
 		name := "disconnect without terminal usage"

@@ -229,6 +229,100 @@ func TestOpenAIStreamDeliversDeltaBeforeNextEvent(t *testing.T) {
 	}
 }
 
+func TestOaiStreamHandlerClaudeDeliversMixedDeltasBeforeUpstreamContinues(t *testing.T) {
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+
+	const first = `data: {"id":"chat-1","model":"gpt-test","choices":[{"delta":{"reasoning":"thinking now","content":"looking now","tool_calls":[{"index":5,"function":{"name":"lookup","arguments":"{\"q\":"}}]}}]}` + "\n\n"
+	pr, pw := io.Pipe()
+	body := struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(strings.NewReader(first), pr), pr}
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		c.Request = r
+		info := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+			RelayFormat: types.RelayFormatClaude, IsStream: true, DisablePing: true,
+		}
+		usage, apiErr := OaiStreamHandler(c, info, &http.Response{Body: body})
+		assert.Nil(t, apiErr)
+		if assert.NotNil(t, usage) {
+			assert.Equal(t, 11, usage.TotalTokens)
+		}
+	}))
+	defer gateway.Close()
+	defer pw.Close()
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	resp, err := httpClient.Post(gateway.URL+"/v1/messages", "application/json", nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	var events []dto.ClaudeResponse
+	readThrough := func(deltaType, value string) int {
+		t.Helper()
+		for {
+			line, err := reader.ReadString('\n')
+			require.NoError(t, err, "missing %s before next upstream event", deltaType)
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			var event dto.ClaudeResponse
+			require.NoError(t, common.UnmarshalJsonStr(data, &event))
+			blank, err := reader.ReadString('\n')
+			require.NoError(t, err)
+			require.Equal(t, "\n", blank, "SSE event must have its delimiter")
+			require.NotEqual(t, "message_stop", event.Type)
+			events = append(events, event)
+			if event.Delta != nil && event.Delta.Type == deltaType {
+				var got *string
+				switch deltaType {
+				case "input_json_delta":
+					got = event.Delta.PartialJson
+				case "text_delta":
+					got = event.Delta.Text
+				}
+				require.NotNil(t, got)
+				require.Equal(t, value, *got)
+				return event.GetIndex()
+			}
+		}
+	}
+	firstToolIndex := readThrough("input_json_delta", `{"q":`)
+	require.Len(t, events, 9)
+	assert.Equal(t, "message_start", events[0].Type)
+	require.NotNil(t, events[2].Delta)
+	require.NotNil(t, events[2].Delta.Thinking)
+	assert.Equal(t, "thinking now", *events[2].Delta.Thinking)
+	require.NotNil(t, events[5].Delta)
+	require.NotNil(t, events[5].Delta.Text)
+	assert.Equal(t, "looking now", *events[5].Delta.Text)
+	require.NotNil(t, events[7].ContentBlock)
+	assert.Equal(t, "lookup", events[7].ContentBlock.Name)
+	assert.NotEmpty(t, events[7].ContentBlock.Id)
+	assert.Equal(t, 2, firstToolIndex)
+
+	_, err = io.WriteString(pw, `data: {"choices":[{"delta":{"content":"still looking"}}]}`+"\n\n")
+	require.NoError(t, err)
+	assert.Equal(t, 3, readThrough("text_delta", "still looking"))
+	_, err = io.WriteString(pw, `data: {"choices":[{"delta":{"tool_calls":[{"index":5,"id":"call-late","function":{"arguments":"42}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n")
+	require.NoError(t, err)
+	assert.Equal(t, firstToolIndex, readThrough("input_json_delta", "42}"))
+
+	_, err = io.WriteString(pw, `data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}`+"\n\ndata: [DONE]\n\n")
+	require.NoError(t, err)
+	final, err := io.ReadAll(reader)
+	require.NoError(t, err, "[DONE] should finish without waiting for upstream EOF")
+	requireOrderedSubstrings(t, string(final), "event: content_block_stop", `"index":2`, "event: content_block_stop", `"index":3`, "event: message_delta", "event: message_stop")
+	assert.Contains(t, string(final), `"stop_reason":"tool_use"`)
+	assert.Contains(t, string(final), `"output_tokens":3`)
+	assert.Equal(t, 1, strings.Count(string(final), "event: message_stop"))
+}
+
 func TestOaiStreamHandlerFinalDeltaAndUsage(t *testing.T) {
 	oldTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -390,6 +484,7 @@ func TestOaiStreamHandlerStreamFailures(t *testing.T) {
 		{"bare EOF", "", 502, 0},
 		{"broken JSON", "data: {bad\n\n", 502, 0},
 		{"524 after finish", finish + errFrame, 524, 3},
+		{"error finish reason", `data: {"choices":[{"delta":{"content":"last partial delta"},"finish_reason":"error"}],"usage":{"completion_tokens":3}}` + "\n\ndata: [DONE]\n\n", 502, 3},
 		{"usage on failure", `data: {"error":"interrupted","status_code":504,"usage":{"completion_tokens":9}}`, 504, 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -408,6 +503,9 @@ func TestOaiStreamHandlerStreamFailures(t *testing.T) {
 			}
 			assert.Equal(t, tc.status, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
 			requireOrderedSubstrings(t, w.Body.String(), "actual summary output", "event: error\n")
+			if tc.name == "error finish reason" {
+				requireOrderedSubstrings(t, w.Body.String(), "last partial delta", "event: error\n")
+			}
 			assert.Equal(t, 1, strings.Count(w.Body.String(), "event: error\n"))
 			assert.NotContains(t, w.Body.String(), "message_stop")
 		})

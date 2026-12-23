@@ -4,6 +4,8 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/regexp"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 )
 
@@ -44,11 +46,13 @@ func ShouldChatCompletionsUseResponsesPolicy(policy model_setting.ChatCompletion
 	return matchAnyModelPattern(policy.ModelPatterns, model)
 }
 
-func ShouldChatCompletionsUseResponsesGlobal(channelID int, channelType int, model string) bool {
-	return ShouldChatCompletionsUseResponsesPolicy(
-		model_setting.GetGlobalSettings().ChatCompletionsToResponsesPolicy,
-		channelID,
-		channelType,
-		model,
-	)
+func ShouldChatCompletionsUseResponses(channelID, channelType int, model string, settings dto.ChannelSettings) bool {
+	global := model_setting.GetGlobalSettings()
+	if global.PassThroughRequestEnabled || settings.PassThroughBodyEnabled {
+		return false
+	}
+	if channelType == constant.ChannelTypeOpenAI && settings.PreferResponses {
+		return true
+	}
+	return ShouldChatCompletionsUseResponsesPolicy(global.ChatCompletionsToResponsesPolicy, channelID, channelType, model)
 }

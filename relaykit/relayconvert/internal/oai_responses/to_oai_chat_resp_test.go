@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -298,9 +299,11 @@ func TestResponsesStreamEventToChatChunksCustomToolAndReasoning(t *testing.T) {
 
 	require.Len(t, chunks, 5)
 	assert.Equal(t, "thinking", chunks[1].Choices[0].Delta.GetReasoningContent())
+	assert.Equal(t, "call_custom", chunks[2].Choices[0].Delta.ToolCalls[0].ID)
 	assert.Equal(t, dto.CustomType, chunks[2].Choices[0].Delta.ToolCalls[0].Type)
 	require.NotNil(t, chunks[2].Choices[0].Delta.ToolCalls[0].Custom)
 	assert.Equal(t, "apply_patch", chunks[2].Choices[0].Delta.ToolCalls[0].Custom.Name)
+	assert.Empty(t, chunks[3].Choices[0].Delta.ToolCalls[0].ID)
 	assert.Equal(t, dto.CustomType, chunks[3].Choices[0].Delta.ToolCalls[0].Type)
 	require.NotNil(t, chunks[3].Choices[0].Delta.ToolCalls[0].Custom)
 	assert.Equal(t, "patch body", chunks[3].Choices[0].Delta.ToolCalls[0].Custom.Input)
@@ -452,9 +455,145 @@ func TestFinalizeResponsesToChatStreamFlushesPendingDeltaOnlyArguments(t *testin
 	assert.Equal(t, "tool_calls", *chunks[2].Choices[0].FinishReason)
 }
 
-func TestResponsesStreamEventToChatChunksFailedEventReturnsError(t *testing.T) {
-	_, err := ResponsesStreamEventToChatChunks(&dto.ResponsesStreamResponse{Type: responsesEventFailed}, newTestResponsesStreamState())
-	require.Error(t, err)
+func TestResponsesStreamFailureDoesNotEmitSuccessOnFinalize(t *testing.T) {
+	for _, event := range []dto.ResponsesStreamResponse{
+		{Type: "error", Message: "upstream overloaded"},
+		{Type: "response.error", Message: "upstream overloaded"},
+		{Type: "response.failed", Response: &dto.OpenAIResponsesResponse{Error: map[string]any{"message": "upstream overloaded"}}},
+	} {
+		t.Run(event.Type, func(t *testing.T) {
+			chat := newTestResponsesStreamState()
+			claude := NewResponsesToClaudeStreamState("msg", "test")
+			text := &dto.ResponsesStreamResponse{Type: responsesEventOutputTextDelta, Delta: "partial"}
+			require.NotEmpty(t, mustStreamChunks(t, chat, text))
+			_, _, err := claude.ConvertChunk(text, 0)
+			require.NoError(t, err)
+			out, err := ResponsesStreamEventToChatChunks(&event, chat)
+			require.ErrorContains(t, err, "upstream overloaded")
+			assert.Empty(t, out)
+			assert.Empty(t, FinalizeResponsesToChatStream(chat))
+			claudeOut, _, err := claude.ConvertChunk(&event, 0)
+			require.ErrorContains(t, err, "upstream overloaded")
+			assert.Empty(t, claudeOut)
+			claudeOut, err = claude.Finalize(0)
+			require.NoError(t, err)
+			assert.Empty(t, claudeOut)
+		})
+	}
+}
+
+func TestResponsesIncompleteEventKeepsRefusalAndReasoningUsage(t *testing.T) {
+	var event dto.ResponsesStreamResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"type":"response.incomplete",
+		"response":{"status":"completed","incomplete_details":{"reason":"content_filter"},
+			"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sorry. "},{"type":"refusal","refusal":"I can’t help with that."}]}],
+			"usage":{"input_tokens":3,"output_tokens":8,"output_tokens_details":{"reasoning_tokens":5}}
+		}
+	}`), &event))
+	const wantText = "Sorry. I can’t help with that."
+	chat, usage, err := ResponsesResponseToChatCompletionsResponse(responsesTerminalResponse(&event), "chatcmpl-test")
+	require.NoError(t, err)
+	assert.Equal(t, wantText, chat.Choices[0].Message.StringContent())
+	assert.Equal(t, "content_filter", chat.Choices[0].FinishReason)
+	assert.Equal(t, 5, usage.CompletionTokenDetails.ReasoningTokens)
+	assert.Equal(t, 11, usage.TotalTokens)
+	assert.Equal(t, "completed", responseStatusString(event.Response), "the terminal event is shared with other consumers")
+
+	state := newTestResponsesStreamState()
+	state.IncludeUsage = true
+	chunks := mustStreamChunks(t, state, &event)
+	var text strings.Builder
+	for _, chunk := range chunks {
+		for _, choice := range chunk.Choices {
+			text.WriteString(choice.Delta.GetContentString())
+		}
+	}
+	assert.Equal(t, wantText, text.String())
+	assert.Equal(t, "content_filter", *chunks[len(chunks)-2].Choices[0].FinishReason)
+	assert.Equal(t, 5, chunks[len(chunks)-1].Usage.CompletionTokenDetails.ReasoningTokens)
+
+	message, _, err := ResponsesResponseToClaudeMessagesResponse(responsesTerminalResponse(&event))
+	require.NoError(t, err)
+	require.Len(t, message.Content, 2)
+	assert.Equal(t, wantText, message.Content[0].GetText()+message.Content[1].GetText())
+	claude := NewResponsesToClaudeStreamState("", "test")
+	converted, _, err := claude.ConvertChunk(&event, 0)
+	require.NoError(t, err)
+	assert.Equal(t, wantText, joinedClaudeDeltas(converted, "text_delta"))
+	assert.Equal(t, message.StopReason, *responsesOfType(converted, "message_delta")[0].Delta.StopReason)
+}
+
+func TestResponsesReasoningSnapshotUsesStreamedRepresentation(t *testing.T) {
+	terminalItem := dto.ResponsesOutput{
+		Type:    responsesOutputTypeReasoning,
+		ID:      "rs",
+		Summary: []dto.ResponsesReasoningSummaryPart{{Type: "summary_text", Text: "Plan first"}, {Type: "summary_text", Text: "Then answer"}},
+		Content: []dto.ResponsesOutputContent{{Type: "reasoning_text", Text: "Unrelated content"}, {Type: "reasoning_text", Text: "Must not replace this summary part"}},
+	}
+	chat := newTestResponsesStreamState()
+	claude := NewResponsesToClaudeStreamState("", "test")
+	var chatText, claudeText strings.Builder
+	for _, event := range []dto.ResponsesStreamResponse{
+		{Type: responsesEventReasoningSummaryDelta, ItemID: terminalItem.ID, SummaryIndex: intPointer(0), Delta: "Plan"},
+		{Type: responsesEventCompleted, Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{terminalItem}}},
+	} {
+		for _, chunk := range mustStreamChunks(t, chat, &event) {
+			for _, choice := range chunk.Choices {
+				chatText.WriteString(choice.Delta.GetReasoningContent())
+			}
+		}
+		converted, _, err := claude.ConvertChunk(&event, 0)
+		require.NoError(t, err)
+		claudeText.WriteString(joinedClaudeDeltas(converted, "thinking_delta"))
+	}
+	assert.Equal(t, "Plan first\n\nThen answer", chatText.String())
+	assert.Equal(t, chatText.String(), claudeText.String())
+}
+
+func TestResponsesContentPartDonePreservesAnnotations(t *testing.T) {
+	var partDone dto.ResponsesStreamResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"type":"response.content_part.done","output_index":0,"content_index":0,"item_id":"msg",
+		"part":{"type":"output_text","text":"Source","annotations":[{"type":"url_citation","url":"https://example.com","start_index":0,"end_index":6}]}
+	}`), &partDone))
+	terminalItem := dto.ResponsesOutput{Type: responsesOutputTypeMessage, Role: "assistant", ID: "msg", Content: []dto.ResponsesOutputContent{
+		{Type: "output_text", Text: "Source", Annotations: partDone.Part.Annotations},
+	}}
+	chat := newTestResponsesStreamState()
+	claude := NewResponsesToClaudeStreamState("", "test")
+	buffer := NewResponsesBufferedAccumulator()
+	var chatAnnotations, claudeAnnotations []string
+	for _, event := range []dto.ResponsesStreamResponse{
+		partDone,
+		{Type: responsesEventOutputItemDone, OutputIndex: intPointer(0), Item: &terminalItem},
+		{Type: responsesEventCompleted, Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{terminalItem}}},
+	} {
+		for _, chunk := range mustStreamChunks(t, chat, &event) {
+			for _, choice := range chunk.Choices {
+				if len(choice.Delta.Annotations) > 0 {
+					chatAnnotations = append(chatAnnotations, string(choice.Delta.Annotations))
+				}
+			}
+		}
+		converted, _, err := claude.ConvertChunk(&event, 0)
+		require.NoError(t, err)
+		for _, chunk := range responsesOfType(converted, "content_block_delta") {
+			if chunk.Delta.Type == "citations_delta" {
+				claudeAnnotations = append(claudeAnnotations, string(chunk.Delta.Citation))
+			}
+		}
+	}
+	require.Len(t, chatAnnotations, 1)
+	assert.JSONEq(t, `[{"type":"url_citation","url_citation":{"url":"https://example.com","start_index":0,"end_index":6}}]`, chatAnnotations[0])
+	require.Len(t, claudeAnnotations, 1)
+	assert.JSONEq(t, `{"type":"web_search_result_location","url":"https://example.com","cited_text":"Source"}`, claudeAnnotations[0])
+	buffer.ProcessEvent(&partDone)
+	response := &dto.OpenAIResponsesResponse{}
+	buffer.SupplementResponseOutput(response)
+	chatResponse, _, err := ResponsesResponseToChatCompletionsResponse(response, "chatcmpl-test")
+	require.NoError(t, err)
+	assert.JSONEq(t, chatAnnotations[0], string(chatResponse.Choices[0].Message.Annotations))
 }
 
 func TestResponsesBufferedAccumulatorSupplementsEmptyTerminalOutput(t *testing.T) {
@@ -637,7 +776,7 @@ func TestResponsesCompletionSnapshotsPreserveStreamedAndBufferedParts(t *testing
 	toolArgs := `{"q":"x"}`
 	response := &dto.OpenAIResponsesResponse{
 		Output: []dto.ResponsesOutput{
-			{Type: responsesOutputTypeReasoning, ID: "rs"},
+			{Type: responsesOutputTypeReasoning, ID: "rs", Summary: []dto.ResponsesReasoningSummaryPart{{Type: "summary_text", Text: "Plan first"}}},
 			{Type: responsesOutputTypeMessage, ID: "msg", Role: "assistant", Content: []dto.ResponsesOutputContent{
 				{Type: "output_text"}, {Type: "output_text"}, {Type: "output_text", Text: last},
 			}},

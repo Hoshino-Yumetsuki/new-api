@@ -28,8 +28,13 @@ type openRouterRequestReasoning struct {
 
 func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
 	openAIRequest := dto.GeneralOpenAIRequest{
-		Model:       claudeRequest.Model,
-		Temperature: claudeRequest.Temperature,
+		Model:                claudeRequest.Model,
+		Temperature:          claudeRequest.Temperature,
+		PromptCacheOptions:   claudeRequest.PromptCacheOptions,
+		PromptCacheRetention: claudeRequest.PromptCacheRetention,
+	}
+	if claudeRequest.PromptCacheKey != nil {
+		openAIRequest.PromptCacheKey = *claudeRequest.PromptCacheKey
 	}
 	if claudeRequest.MaxTokens != nil {
 		openAIRequest.MaxTokens = kitutil.GetPointer(*claudeRequest.MaxTokens)

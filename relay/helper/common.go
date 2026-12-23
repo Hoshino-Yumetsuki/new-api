@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -223,42 +224,22 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	if err != nil {
 		return fmt.Errorf("error marshalling stream response: %w", err)
 	}
-	return writeStreamEvent(c, resp.Type, string(jsonData))
+	return writeSSEData(c, resp.Type, jsonData)
 }
 
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
-	return writeStreamEvent(c, resp.Type, data)
+	return writeSSEData(c, resp.Type, common.StringToByteSlice(data))
 }
 
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
-	return writeStreamEvent(c, resp.Type, data)
-}
-
-func writeStreamEvent(c *gin.Context, eventType, data string) error {
-	if requestContextDone(c) {
-		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
-	}
-
-	restored := service.RestoreResponseModel(c, common.StringToByteSlice(data))
-	if !bytes.Equal(restored, common.StringToByteSlice(data)) {
-		data = string(restored)
-	}
-	event := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", eventType)}
-	if err := event.Render(c.Writer); err != nil {
-		return err
-	}
-	event.Data = fmt.Sprintf("data: %s", data)
-	if err := event.Render(c.Writer); err != nil {
-		return err
-	}
-	return FlushWriter(c)
+	return writeSSEData(c, resp.Type, common.StringToByteSlice(data))
 }
 
 func StringData(c *gin.Context, str string) error {
-	return writeSSEData(c, common.StringToByteSlice(str))
+	return writeSSEData(c, "", common.StringToByteSlice(str))
 }
 
-func writeSSEData(c *gin.Context, data []byte) error {
+func writeSSEData(c *gin.Context, eventType string, data []byte) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
 	}
@@ -274,7 +255,19 @@ func writeSSEData(c *gin.Context, data []byte) error {
 	if bytes.IndexByte(data, '\r') >= 0 {
 		data = bytes.ReplaceAll(data, []byte("\r"), []byte(`\r`))
 	}
-	frame := make([]byte, 0, len("data: ")+len(data)+len("\n\n"))
+	size := len("data: ") + len(data) + len("\n\n")
+	if eventType != "" {
+		if strings.ContainsAny(eventType, "\r\n") {
+			return errors.New("invalid SSE event type")
+		}
+		size += len("event: ") + len(eventType) + 1
+	}
+	frame := make([]byte, 0, size)
+	if eventType != "" {
+		frame = append(frame, "event: "...)
+		frame = append(frame, eventType...)
+		frame = append(frame, '\n')
+	}
 	frame = append(frame, "data: "...)
 	frame = append(frame, data...)
 	frame = append(frame, '\n', '\n')
@@ -307,7 +300,7 @@ func ObjectData(c *gin.Context, object any) error {
 	if err != nil {
 		return fmt.Errorf("error marshalling object: %w", err)
 	}
-	return writeSSEData(c, jsonData)
+	return writeSSEData(c, "", jsonData)
 }
 
 func Done(c *gin.Context) {

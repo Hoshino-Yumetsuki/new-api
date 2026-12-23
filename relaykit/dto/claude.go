@@ -141,6 +141,28 @@ type ClaudeMessage struct {
 	OutputConfig json.RawMessage `json:"output_config,omitempty"`
 }
 
+// Keep block arrays raw until a converter knows their schema. Decoding tool
+// inputs through map[string]any would round integer arguments above 2^53.
+func (c *ClaudeMessage) UnmarshalJSON(data []byte) error {
+	type fields ClaudeMessage
+	var wire struct {
+		fields
+		Content json.RawMessage `json:"content"`
+	}
+	if err := kitutil.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*c = ClaudeMessage(wire.fields)
+	switch kitutil.GetJsonType(wire.Content) {
+	case "array":
+		c.Content = wire.Content
+	case "unknown", "null":
+	default:
+		return kitutil.Unmarshal(wire.Content, &c.Content)
+	}
+	return nil
+}
+
 func (c *ClaudeMessage) IsStringContent() bool {
 	if c.Content == nil {
 		return false
@@ -150,29 +172,17 @@ func (c *ClaudeMessage) IsStringContent() bool {
 }
 
 func (c *ClaudeMessage) GetStringContent() string {
-	if c.Content == nil {
-		return ""
+	if text, ok := c.Content.(string); ok {
+		return text
 	}
-	switch c.Content.(type) {
-	case string:
-		return c.Content.(string)
-	case []any:
-		var contentStr strings.Builder
-		for _, contentItem := range c.Content.([]any) {
-			contentMap, ok := contentItem.(map[string]any)
-			if !ok {
-				continue
-			}
-			if contentMap["type"] == ContentTypeText {
-				if subStr, ok := contentMap["text"].(string); ok {
-					contentStr.WriteString(subStr)
-				}
-			}
+	blocks, _ := c.ParseContent()
+	var text strings.Builder
+	for _, block := range blocks {
+		if block.Type == ContentTypeText {
+			text.WriteString(block.GetText())
 		}
-		return contentStr.String()
 	}
-
-	return ""
+	return text.String()
 }
 
 func (c *ClaudeMessage) SetStringContent(content string) {
@@ -184,6 +194,11 @@ func (c *ClaudeMessage) SetContent(content any) {
 }
 
 func (c *ClaudeMessage) ParseContent() ([]ClaudeMediaMessage, error) {
+	if raw, ok := c.Content.(json.RawMessage); ok {
+		var blocks []ClaudeMediaMessage
+		err := kitutil.Unmarshal(raw, &blocks)
+		return blocks, err
+	}
 	return kitutil.Any2Type[[]ClaudeMediaMessage](c.Content)
 }
 
@@ -251,6 +266,10 @@ type ClaudeRequest struct {
 	Thinking          *Thinking       `json:"thinking,omitempty"`
 	McpServers        json.RawMessage `json:"mcp_servers,omitempty"`
 	Metadata          json.RawMessage `json:"metadata,omitempty"`
+	// OpenAI extensions accepted on ingress, never sent to native Messages.
+	PromptCacheKey       *string         `json:"-"`
+	PromptCacheRetention json.RawMessage `json:"-"`
+	PromptCacheOptions   json.RawMessage `json:"-"`
 	// vLLM Messages extension; forwarded verbatim when present.
 	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
 	// Speed specifies the Claude inference speed mode.
@@ -268,12 +287,18 @@ func (c *ClaudeRequest) UnmarshalJSON(data []byte) error {
 	type requestFields ClaudeRequest
 	var fields struct {
 		requestFields
-		Tools json.RawMessage `json:"tools,omitempty"`
+		Tools                json.RawMessage `json:"tools,omitempty"`
+		PromptCacheKey       *string         `json:"prompt_cache_key"`
+		PromptCacheRetention json.RawMessage `json:"prompt_cache_retention"`
+		PromptCacheOptions   json.RawMessage `json:"prompt_cache_options"`
 	}
 	if err := kitutil.Unmarshal(data, &fields); err != nil {
 		return err
 	}
 	*c = ClaudeRequest(fields.requestFields)
+	c.PromptCacheKey = fields.PromptCacheKey
+	c.PromptCacheRetention = fields.PromptCacheRetention
+	c.PromptCacheOptions = fields.PromptCacheOptions
 	if len(fields.Tools) > 0 && kitutil.GetJsonType(fields.Tools) != "null" {
 		c.Tools = fields.Tools
 	}

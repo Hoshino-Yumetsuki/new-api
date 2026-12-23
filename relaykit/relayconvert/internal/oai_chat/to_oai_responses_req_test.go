@@ -193,6 +193,83 @@ func TestChatCompletionsRequestToResponsesRequestPreservesPenalties(t *testing.T
 	}
 }
 
+func TestChatCompletionsRequestToResponsesRequestKeepsToolHistory(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"gpt-test",
+		"messages":[
+			{"role":"system","content":"starting rules"},
+			{"role":"user","content":"check this"},
+			{"role":"assistant","content":[{"type":"text","text":"checking"}],"tool_calls":[
+				{"id":" call_fn ","type":"function","function":{"name":"lookup","arguments":"{}"}}
+			]},
+			{"role":"tool","tool_call_id":"call_fn","content":[{"type":"text","text":"found"},{"type":"text","text":"two rows"}]},
+			{"role":"developer","content":"updated rules"},
+			{"role":"assistant","content":null,"tool_calls":[
+				{"id":" call_custom ","type":"custom","custom":{"name":"patch","input":"raw input"}}
+			]},
+			{"role":"tool","tool_call_id":"call_custom","content":"applied"}
+		]
+	}`), &req))
+
+	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	require.NoError(t, err)
+	assert.JSONEq(t, `"starting rules"`, string(got.Instructions))
+	assert.JSONEq(t, `[
+		{"role":"user","content":"check this"},
+		{"role":"assistant","content":[{"type":"output_text","text":"checking","annotations":[]}]},
+		{"type":"function_call","call_id":"call_fn","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_fn","output":[{"type":"input_text","text":"found"},{"type":"input_text","text":"two rows"}]},
+		{"role":"developer","content":"updated rules"},
+		{"type":"custom_tool_call","call_id":"call_custom","name":"patch","input":"raw input"},
+		{"type":"custom_tool_call_output","call_id":"call_custom","output":"applied"}
+	]`, string(got.Input))
+}
+
+func TestChatCompletionsRequestToResponsesRequestPreservesCompatibleControls(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"gpt-test",
+		"messages":[{"role":"user","content":"hello"}],
+		"stream":true,"stream_options":{"include_usage":true,"include_obfuscation":true},
+		"temperature":0,"top_p":0,"max_completion_tokens":128,"max_tokens":64,"store":false,
+		"service_tier":"flex","safety_identifier":"client-tag",
+		"prompt_cache_options":{"ttl":60},"prompt_cache_retention":"24h",
+		"verbosity":"low","response_format":{"type":"json_schema","json_schema":{
+			"name":"answer","strict":false,"schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}}
+		}}
+	}`), &req))
+	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	require.NoError(t, err)
+	wire, err := kitutil.Marshal(got)
+	require.NoError(t, err)
+
+	assert.Equal(t, "true", ojson.GetBytes(wire, "stream").Raw)
+	assert.JSONEq(t, `{"include_obfuscation":true}`, ojson.GetBytes(wire, "stream_options").Raw)
+	assert.Equal(t, "0", ojson.GetBytes(wire, "temperature").Raw)
+	assert.Equal(t, "0", ojson.GetBytes(wire, "top_p").Raw)
+	assert.Equal(t, "128", ojson.GetBytes(wire, "max_output_tokens").Raw)
+	assert.Equal(t, "false", ojson.GetBytes(wire, "store").Raw)
+	assert.Equal(t, "flex", ojson.GetBytes(wire, "service_tier").String())
+	assert.Equal(t, "client-tag", ojson.GetBytes(wire, "safety_identifier").String())
+	assert.Equal(t, "24h", ojson.GetBytes(wire, "prompt_cache_retention").String())
+	assert.JSONEq(t, `{"ttl":60}`, ojson.GetBytes(wire, "prompt_cache_options").Raw)
+	assert.JSONEq(t, `{"verbosity":"low","format":{"type":"json_schema","name":"answer","strict":false,"schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}}}}`, string(got.Text))
+	assert.Equal(t, `{"z":{"type":"string"},"a":{"type":"string"}}`, ojson.GetBytes(wire, "text.format.schema.properties").Raw)
+
+	req.StreamOptions.IncludeObfuscation = lo.ToPtr(false)
+	got, err = ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	require.NoError(t, err)
+	wire, err = kitutil.Marshal(got)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"include_obfuscation":false}`, ojson.GetBytes(wire, "stream_options").Raw)
+
+	req.StreamOptions.IncludeObfuscation = nil
+	got, err = ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	require.NoError(t, err)
+	assert.Nil(t, got.StreamOptions, "include_usage alone must not produce upstream stream_options")
+}
+
 func assistantMessageWithTool(content string, id string, name string, args string) dto.Message {
 	msg := dto.Message{Role: "assistant", Content: content}
 	msg.SetToolCalls([]dto.ToolCallRequest{

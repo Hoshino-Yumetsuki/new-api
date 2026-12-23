@@ -19,73 +19,6 @@ func generateStopBlock(index int) *dto.ClaudeResponse {
 	}
 }
 
-func stopOpenBlocks(state *convmeta.ClaudeConvertInfo) []*dto.ClaudeResponse {
-	if state == nil {
-		return nil
-	}
-	switch state.LastMessagesType {
-	case convmeta.LastMessageTypeText, convmeta.LastMessageTypeThinking:
-		return []*dto.ClaudeResponse{generateStopBlock(state.Index)}
-	case convmeta.LastMessageTypeTools:
-		if len(state.ToolCalls) == 0 {
-			responses := make([]*dto.ClaudeResponse, 0, state.ToolCallMaxIndexOffset+1)
-			for offset := 0; offset <= state.ToolCallMaxIndexOffset; offset++ {
-				responses = append(responses, generateStopBlock(state.ToolCallBaseIndex+offset))
-			}
-			return responses
-		}
-		responses := make([]*dto.ClaudeResponse, 0, len(state.ToolCalls))
-		for _, tool := range state.ToolCalls {
-			if tool != nil && tool.Started {
-				responses = append(responses, generateStopBlock(tool.BlockIndex))
-			}
-		}
-		return responses
-	default:
-		return nil
-	}
-}
-
-func startPendingToolBlocks(state *convmeta.ClaudeConvertInfo) []*dto.ClaudeResponse {
-	if state == nil || state.LastMessagesType != convmeta.LastMessageTypeTools {
-		return nil
-	}
-	responses := make([]*dto.ClaudeResponse, 0)
-	for _, tool := range state.ToolCalls {
-		if tool == nil || tool.Started || tool.Name == "" {
-			continue
-		}
-		if tool.ID == "" {
-			tool.ID = fmt.Sprintf("toolu_%s", kitutil.GetUUID())
-		}
-		idx := tool.BlockIndex
-		responses = append(responses, &dto.ClaudeResponse{
-			Index: &idx,
-			Type:  "content_block_start",
-			ContentBlock: &dto.ClaudeMediaMessage{
-				Id:    tool.ID,
-				Type:  "tool_use",
-				Name:  tool.Name,
-				Input: map[string]any{},
-			},
-		})
-		tool.Started = true
-		if tool.PendingArguments != "" {
-			arguments := tool.PendingArguments
-			responses = append(responses, &dto.ClaudeResponse{
-				Index: &idx,
-				Type:  "content_block_delta",
-				Delta: &dto.ClaudeMediaMessage{
-					Type:        "input_json_delta",
-					PartialJson: &arguments,
-				},
-			})
-			tool.PendingArguments = ""
-		}
-	}
-	return responses
-}
-
 func buildClaudeUsageFromOpenAIUsage(oaiUsage *dto.Usage) *dto.ClaudeUsage {
 	return sharedclaude.UsageFromOpenAI(oaiUsage)
 }
@@ -104,39 +37,15 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 	}
 
 	var claudeResponses []*dto.ClaudeResponse
-	// stopOpenBlocks emits the required content_block_stop event(s) for the currently open block(s)
-	// according to Anthropic's SSE streaming state machine:
-	// content_block_start -> content_block_delta* -> content_block_stop (per index).
-	//
-	// For text/thinking, there is at most one open block at state.Index.
-	// For tools, OpenAI tool_calls can stream multiple parallel tool_use blocks (indexed from 0),
-	// so we may have multiple open blocks and must stop each one explicitly.
-	appendStopOpenBlocks := func() {
-		claudeResponses = append(claudeResponses, startPendingToolBlocks(state)...)
-		claudeResponses = append(claudeResponses, stopOpenBlocks(state)...)
-	}
-	// stopOpenBlocksAndAdvance closes the currently open block(s) and advances the content block index
-	// to the next available slot for subsequent content_block_start events.
-	//
-	// This prevents invalid streams where a content_block_delta (e.g. thinking_delta) is emitted for an
-	// index whose active content_block type is different (the typical cause of "Mismatched content block type").
-	stopOpenBlocksAndAdvance := func() {
-		if state.LastMessagesType == convmeta.LastMessageTypeNone {
-			return
-		}
-		appendStopOpenBlocks()
+	// Text and thinking blocks close when their type changes. Tool blocks
+	// stay open until the message ends so interleaved deltas can continue them.
+	stopNarrativeBlock := func() {
 		switch state.LastMessagesType {
-		case convmeta.LastMessageTypeTools:
-			state.Index = state.ToolCallBaseIndex + len(state.ToolCalls)
-			state.ToolCallBaseIndex = 0
-			state.ToolCallMaxIndexOffset = 0
-			state.ToolCalls = nil
-			state.ToolCallByIndex = nil
-			state.ToolCallByID = nil
-		default:
+		case convmeta.LastMessageTypeText, convmeta.LastMessageTypeThinking:
+			claudeResponses = append(claudeResponses, generateStopBlock(state.Index))
 			state.Index++
+			state.LastMessagesType = convmeta.LastMessageTypeNone
 		}
-		state.LastMessagesType = convmeta.LastMessageTypeNone
 	}
 	appendCitationDeltas := func(raw []byte) {
 		citations := chatAnnotationsToClaude(raw, "")
@@ -144,7 +53,7 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 			return
 		}
 		if state.LastMessagesType != convmeta.LastMessageTypeText {
-			stopOpenBlocksAndAdvance()
+			stopNarrativeBlock()
 			idx := state.Index
 			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
 				Index: &idx,
@@ -201,154 +110,124 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 			state.FinishReason = *chosenChoice.FinishReason
 		}
 
-		if len(chosenChoice.Delta.ToolCalls) > 0 {
-			toolCalls := chosenChoice.Delta.ToolCalls
-			if state.LastMessagesType != convmeta.LastMessageTypeTools {
-				stopOpenBlocksAndAdvance()
-				state.ToolCallBaseIndex = state.Index
-				state.ToolCallMaxIndexOffset = 0
-				state.ToolCalls = nil
-				state.ToolCallByIndex = make(map[int]*convmeta.ClaudeStreamToolCall)
-				state.ToolCallByID = make(map[string]*convmeta.ClaudeStreamToolCall)
+		// Providers may send reasoning, text, and tool calls in the same chunk.
+		// Emit each in order rather than letting tool calls replace text or thinking.
+		if reasoning := chosenChoice.Delta.GetReasoningContent(); reasoning != "" {
+			if state.LastMessagesType != convmeta.LastMessageTypeThinking {
+				stopNarrativeBlock()
+				idx := state.Index
+				claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
+					Index: &idx,
+					Type:  "content_block_start",
+					ContentBlock: &dto.ClaudeMediaMessage{
+						Type:     "thinking",
+						Thinking: kitutil.GetPointer[string](""),
+					},
+				})
+				state.LastMessagesType = convmeta.LastMessageTypeThinking
 			}
-			state.LastMessagesType = convmeta.LastMessageTypeTools
+			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
+				Index: kitutil.GetPointer[int](state.Index),
+				Type:  "content_block_delta",
+				Delta: &dto.ClaudeMediaMessage{
+					Type:     "thinking_delta",
+					Thinking: &reasoning,
+				},
+			})
+		}
+		if textContent := chosenChoice.Delta.GetContentString(); textContent != "" {
+			if state.LastMessagesType != convmeta.LastMessageTypeText {
+				stopNarrativeBlock()
+				idx := state.Index
+				claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
+					Index: &idx,
+					Type:  "content_block_start",
+					ContentBlock: &dto.ClaudeMediaMessage{
+						Type: "text",
+						Text: kitutil.GetPointer[string](""),
+					},
+				})
+				state.LastMessagesType = convmeta.LastMessageTypeText
+			}
+			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
+				Index: kitutil.GetPointer[int](state.Index),
+				Type:  "content_block_delta",
+				Delta: &dto.ClaudeMediaMessage{
+					Type: "text_delta",
+					Text: kitutil.GetPointer[string](textContent),
+				},
+			})
+		}
+
+		appendCitationDeltas(chosenChoice.Delta.Annotations)
+		if len(chosenChoice.Delta.ToolCalls) > 0 {
 			if state.ToolCallByIndex == nil {
 				state.ToolCallByIndex = make(map[int]*convmeta.ClaudeStreamToolCall)
-			}
-			if state.ToolCallByID == nil {
 				state.ToolCallByID = make(map[string]*convmeta.ClaudeStreamToolCall)
 			}
-			for i, toolCall := range toolCalls {
+			for i, toolCall := range chosenChoice.Delta.ToolCalls {
 				toolIndex := i
 				if toolCall.Index != nil {
 					toolIndex = *toolCall.Index
 				}
 				incomingID := strings.TrimSpace(toolCall.ID)
-				var tool *convmeta.ClaudeStreamToolCall
-				if incomingID != "" {
-					tool = state.ToolCallByID[incomingID]
-				}
+				tool := state.ToolCallByID[incomingID]
 				if tool == nil {
 					tool = state.ToolCallByIndex[toolIndex]
 				}
-				if tool != nil && incomingID != "" && tool.ID != "" && tool.ID != incomingID {
-					tool = nil
-				}
-				if tool == nil {
-					tool = &convmeta.ClaudeStreamToolCall{
-						BlockIndex: state.ToolCallBaseIndex + len(state.ToolCalls),
-					}
-					state.ToolCalls = append(state.ToolCalls, tool)
+				if tool == nil || (incomingID != "" && tool.ID != "" && tool.ID != incomingID) {
+					tool = &convmeta.ClaudeStreamToolCall{}
 				}
 				state.ToolCallByIndex[toolIndex] = tool
-				if tool.ID == "" && incomingID != "" {
+				if incomingID != "" {
 					tool.ID = incomingID
 					state.ToolCallByID[incomingID] = tool
 				}
-				if tool.Name == "" && strings.TrimSpace(toolCall.Function.Name) != "" {
-					tool.Name = strings.TrimSpace(toolCall.Function.Name)
-				}
+				arguments := toolCall.Function.Arguments
 				if !tool.Started {
-					tool.PendingArguments += toolCall.Function.Arguments
-				}
-
-				idx := tool.BlockIndex
-				if !tool.Started && tool.ID != "" && tool.Name != "" {
+					name := strings.TrimSpace(toolCall.Function.Name)
+					if name == "" {
+						tool.PendingArguments += arguments
+						continue
+					}
+					id := tool.ID
+					if id == "" {
+						// Claude requires an ID at block start. Keep the Chat index
+						// mapping so a real ID in a later chunk can still match.
+						id = fmt.Sprintf("toolu_%s", kitutil.GetUUID())
+					}
+					stopNarrativeBlock()
+					// Allocate indices in emitted order, not order of discovery:
+					// an earlier call may still be waiting for its name.
+					tool.BlockIndex = state.Index
+					state.Index++
+					tool.Started = true
+					state.ToolCalls = append(state.ToolCalls, tool)
 					claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-						Index: &idx,
+						Index: &tool.BlockIndex,
 						Type:  "content_block_start",
 						ContentBlock: &dto.ClaudeMediaMessage{
-							Id:    tool.ID,
+							Id:    id,
 							Type:  "tool_use",
-							Name:  tool.Name,
+							Name:  name,
 							Input: map[string]any{},
 						},
 					})
-					tool.Started = true
-					if tool.PendingArguments != "" {
-						arguments := tool.PendingArguments
-						claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-							Index: &idx,
-							Type:  "content_block_delta",
-							Delta: &dto.ClaudeMediaMessage{
-								Type:        "input_json_delta",
-								PartialJson: &arguments,
-							},
-						})
-						tool.PendingArguments = ""
-					}
-					continue
+					arguments = tool.PendingArguments + arguments
+					tool.PendingArguments = ""
 				}
-
-				if tool.Started && toolCall.Function.Arguments != "" {
+				if arguments != "" {
 					claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-						Index: &idx,
+						Index: &tool.BlockIndex,
 						Type:  "content_block_delta",
 						Delta: &dto.ClaudeMediaMessage{
 							Type:        "input_json_delta",
-							PartialJson: &toolCall.Function.Arguments,
+							PartialJson: &arguments,
 						},
 					})
 				}
-			}
-			state.ToolCallMaxIndexOffset = len(state.ToolCalls) - 1
-			if len(state.ToolCalls) > 0 {
-				state.Index = state.ToolCallBaseIndex + len(state.ToolCalls) - 1
-			}
-		} else {
-			// Some upstreams put the last reasoning token and the first answer
-			// text in one chunk: the thinking block closes before the text block opens.
-			reasoning := chosenChoice.Delta.GetReasoningContent()
-			textContent := chosenChoice.Delta.GetContentString()
-			if reasoning != "" {
-				if state.LastMessagesType != convmeta.LastMessageTypeThinking {
-					stopOpenBlocksAndAdvance()
-					idx := state.Index
-					claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-						Index: &idx,
-						Type:  "content_block_start",
-						ContentBlock: &dto.ClaudeMediaMessage{
-							Type:     "thinking",
-							Thinking: kitutil.GetPointer[string](""),
-						},
-					})
-				}
-				state.LastMessagesType = convmeta.LastMessageTypeThinking
-				claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-					Index: kitutil.GetPointer[int](state.Index),
-					Type:  "content_block_delta",
-					Delta: &dto.ClaudeMediaMessage{
-						Type:     "thinking_delta",
-						Thinking: &reasoning,
-					},
-				})
-			}
-			if textContent != "" {
-				if state.LastMessagesType != convmeta.LastMessageTypeText {
-					stopOpenBlocksAndAdvance()
-					idx := state.Index
-					claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-						Index: &idx,
-						Type:  "content_block_start",
-						ContentBlock: &dto.ClaudeMediaMessage{
-							Type: "text",
-							Text: kitutil.GetPointer[string](""),
-						},
-					})
-				}
-				state.LastMessagesType = convmeta.LastMessageTypeText
-				claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-					Index: kitutil.GetPointer[int](state.Index),
-					Type:  "content_block_delta",
-					Delta: &dto.ClaudeMediaMessage{
-						Type: "text_delta",
-						Text: kitutil.GetPointer[string](textContent),
-					},
-				})
 			}
 		}
-
-		appendCitationDeltas(chosenChoice.Delta.Annotations)
 	}
 
 	// A prior usage snapshot need not include the last delta. Wait for usage
@@ -378,8 +257,14 @@ func FinalizeStreamResponseOpenAI2Claude(info convmeta.Meta) []*dto.ClaudeRespon
 			InputTokens: info.GetEstimatePromptTokens(),
 		}
 	}
-	responses := startPendingToolBlocks(state)
-	responses = append(responses, stopOpenBlocks(state)...)
+	responses := make([]*dto.ClaudeResponse, 0, len(state.ToolCalls)+3)
+	for _, tool := range state.ToolCalls {
+		responses = append(responses, generateStopBlock(tool.BlockIndex))
+	}
+	switch state.LastMessagesType {
+	case convmeta.LastMessageTypeText, convmeta.LastMessageTypeThinking:
+		responses = append(responses, generateStopBlock(state.Index))
+	}
 	responses = append(responses,
 		&dto.ClaudeResponse{
 			Type:  "message_delta",

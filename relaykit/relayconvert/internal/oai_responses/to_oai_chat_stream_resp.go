@@ -88,9 +88,9 @@ func ResponsesStreamEventToChatChunks(event *dto.ResponsesStreamResponse, state 
 		return nil, nil
 	}
 
+	state.applyResponseMetadata(event.Response)
 	switch event.Type {
 	case responsesEventCreated:
-		state.applyResponseMetadata(event.Response)
 		return state.ensureStart(), nil
 	case responsesEventOutputItemAdded, responsesEventOutputItemDone:
 		return state.outputItemChunks(event)
@@ -99,29 +99,37 @@ func ResponsesStreamEventToChatChunks(event *dto.ResponsesStreamResponse, state 
 	case responsesEventFunctionArgsDone, responsesEventCustomToolInputDone:
 		return state.flushPendingTool(event), nil
 	case responsesEventCompleted, responsesEventDone, responsesEventIncomplete:
-		response := event.Response
-		if event.Type == responsesEventIncomplete {
-			response = ensureIncompleteResponse(response)
-		}
-		state.applyResponseMetadata(response)
+		response := responsesTerminalResponse(event)
 		chunks, err := state.terminalOutputChunks(response)
 		if err != nil {
 			return nil, err
 		}
 		chunks = append(chunks, state.finalize(response)...)
 		return chunks, nil
-	case responsesEventFailed, responsesEventError:
-		return nil, fmt.Errorf("responses stream error: %s", event.Type)
+	case responsesEventFailed, responsesEventError, responsesEventLegacyError:
+		state.finalized = true
+		return nil, responsesStreamError(event)
 	}
 	kind, index, text, snapshot := responsesEventTextPart(event)
 	if kind == "" {
 		return nil, nil
 	}
 	item := state.textItems.ensureItem(event, kind)
+	if !acceptsResponsesReasoning(&item.reasoningSource, responsesReasoningEventSource(event.Type), text) {
+		return nil, nil
+	}
 	if event.Type == responsesEventOutputTextAnnotationAdded {
 		return state.annotationRawDelta(item.Parts.part(index), event.Annotation)
 	}
-	return state.textPartChunks(item, index, text, snapshot), nil
+	chunks := state.textPartChunks(item, index, text, snapshot)
+	if event.Type == responsesEventContentPartDone && len(event.Part.Annotations) > 0 {
+		annotations, err := state.annotationSnapshot(item.Parts.part(index), event.Part.Annotations)
+		if err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, annotations...)
+	}
+	return chunks, nil
 }
 
 func FinalizeResponsesToChatStream(state *ResponsesToChatStreamState) []dto.ChatCompletionsStreamResponse {
@@ -209,16 +217,27 @@ func (s *ResponsesToChatStreamState) outputItemChunks(event *dto.ResponsesStream
 	}
 	item := s.textItems.ensureItem(event, out.Type)
 	var chunks []dto.ChatCompletionsStreamResponse
-	for i, content := range responsesOutputTextParts(out) {
-		part := item.Parts.part(i)
+	for i, content := range responsesStreamOutputParts(out, &item.reasoningSource) {
 		chunks = append(chunks, s.textPartChunks(item, i, content.Text, true)...)
-		for _, annotation := range content.Annotations[min(part.annotationCount, len(content.Annotations)):] {
-			converted, err := s.annotationDelta(part, annotation)
+		if len(content.Annotations) > 0 {
+			annotations, err := s.annotationSnapshot(item.Parts.part(i), content.Annotations)
 			if err != nil {
 				return nil, err
 			}
-			chunks = append(chunks, converted...)
+			chunks = append(chunks, annotations...)
 		}
+	}
+	return chunks, nil
+}
+
+func (s *ResponsesToChatStreamState) annotationSnapshot(part *responsesTextPart, annotations []any) ([]dto.ChatCompletionsStreamResponse, error) {
+	var chunks []dto.ChatCompletionsStreamResponse
+	for _, annotation := range annotations[min(part.annotationCount, len(annotations)):] {
+		converted, err := s.annotationDelta(part, annotation)
+		if err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, converted...)
 	}
 	return chunks, nil
 }
@@ -485,9 +504,11 @@ func (s *ResponsesToChatStreamState) toolDelta(tool *responsesStreamTool) []dto.
 			tool.NameSent = true
 		}
 	}
-	if !tool.Sent {
-		tool.Sent = true
+	if tool.Sent {
+		// Chat clients concatenate delta strings, including the tool ID.
+		responseTool.ID = ""
 	}
+	tool.Sent = true
 	if argsDelta != "" {
 		tool.ArgsSentAt += len(argsDelta)
 		s.usageText.WriteString(argsDelta)
@@ -639,13 +660,14 @@ type ResponsesBufferedAccumulator struct {
 }
 
 type responsesBufferedItem struct {
-	Type        string
-	ID          string
-	OutputIndex int
-	Parts       responsesTextParts
-	Annotations map[int][]any
-	Refusals    map[int]bool
-	ToolIndex   int
+	Type            string
+	ID              string
+	OutputIndex     int
+	Parts           responsesTextParts
+	Annotations     map[int][]any
+	Refusals        map[int]bool
+	ToolIndex       int
+	ReasoningSource string
 }
 
 type responsesBufferedTool struct {
@@ -680,8 +702,8 @@ func (a *ResponsesBufferedAccumulator) ProcessEvent(event *dto.ResponsesStreamRe
 		switch {
 		case isResponsesTextOutput(out):
 			item := a.ensureItem(event, out.Type)
-			for i, content := range responsesOutputTextParts(out) {
-				if out.Type == responsesOutputTypeMessage && out.Content[i].Type == "refusal" {
+			for i, content := range responsesStreamOutputParts(out, &item.ReasoningSource) {
+				if out.Type == responsesOutputTypeMessage && content.Type == "refusal" {
 					item.setRefusal(i)
 				}
 				item.Parts.part(i).append(content.Text, true)
@@ -729,6 +751,9 @@ func (a *ResponsesBufferedAccumulator) ProcessEvent(event *dto.ResponsesStreamRe
 			return
 		}
 		item := a.ensureItem(event, kind)
+		if !acceptsResponsesReasoning(&item.ReasoningSource, responsesReasoningEventSource(event.Type), text) {
+			return
+		}
 		if event.Type == responsesEventOutputTextAnnotationAdded {
 			var annotation any
 			if err := kitutil.Unmarshal(event.Annotation, &annotation); err == nil && annotation != nil {
@@ -743,6 +768,12 @@ func (a *ResponsesBufferedAccumulator) ProcessEvent(event *dto.ResponsesStreamRe
 				item.setRefusal(index)
 			}
 			item.Parts.part(index).append(text, snapshot)
+			if event.Type == responsesEventContentPartDone && len(event.Part.Annotations) > len(item.Annotations[index]) {
+				if item.Annotations == nil {
+					item.Annotations = make(map[int][]any)
+				}
+				item.Annotations[index] = event.Part.Annotations
+			}
 		}
 	}
 }
@@ -828,8 +859,30 @@ func (a *ResponsesBufferedAccumulator) SupplementResponseOutput(resp *dto.OpenAI
 				}
 			}
 		case out.Type == responsesOutputTypeReasoning:
-			if reasoningOutputText(out) == "" {
-				out.Summary = a.buildItem(item).Summary
+			source := responsesReasoningOutputSource(out)
+			if item.ReasoningSource == "" || (item.ReasoningSource == "summary" && source == "content") {
+				continue
+			}
+			for _, j := range item.partIndexes() {
+				part := item.textContent(j)
+				if part.Text == "" {
+					continue
+				}
+				if item.ReasoningSource == "content" {
+					part.Type = "reasoning_text"
+					if j >= len(out.Content) {
+						out.Content = append(out.Content, part)
+					} else if out.Content[j].Text == "" {
+						out.Content[j] = part
+					}
+				} else {
+					summary := dto.ResponsesReasoningSummaryPart{Type: "summary_text", Text: part.Text}
+					if j >= len(out.Summary) {
+						out.Summary = append(out.Summary, summary)
+					} else if out.Summary[j].Text == "" {
+						out.Summary[j] = summary
+					}
+				}
 			}
 		case isResponsesToolOutputType(out.Type):
 			fallback := a.buildItem(item)
@@ -904,7 +957,12 @@ func (a *ResponsesBufferedAccumulator) buildItem(item *responsesBufferedItem) dt
 				continue
 			}
 			if item.Type == responsesOutputTypeReasoning {
-				output.Summary = append(output.Summary, dto.ResponsesReasoningSummaryPart{Type: "summary_text", Text: part.Text})
+				if item.ReasoningSource == "content" {
+					part.Type = "reasoning_text"
+					output.Content = append(output.Content, part)
+				} else {
+					output.Summary = append(output.Summary, dto.ResponsesReasoningSummaryPart{Type: "summary_text", Text: part.Text})
+				}
 			} else {
 				output.Role = "assistant"
 				output.Content = append(output.Content, part)

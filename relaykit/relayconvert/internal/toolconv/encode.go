@@ -446,6 +446,10 @@ func attachOpenAIResponsesRequest(request any, set Set, options *convmeta.Option
 			}
 			if definition.Function.Strict != nil {
 				tool["strict"] = *definition.Function.Strict
+			} else if set.Source != types.RelayFormatOpenAIResponses {
+				// Unlike the source protocols, Responses can normalize omitted
+				// strict to true, changing which parameters are required.
+				tool["strict"] = false
 			}
 			deleteEmptyStrings(tool)
 			tools = append(tools, tool)
@@ -524,8 +528,16 @@ func attachOpenAIResponsesRequest(request any, set Set, options *convmeta.Option
 		return nil, diagnostics, err
 	}
 	target.Tools = encoded
-	normalizedChoice, allowedChoiceDiagnostics := narrowAllowedFunctionChoice(set.Choice, types.RelayFormatOpenAIResponses)
-	choice, choiceDiagnostics, err := encodeOpenAIResponsesChoice(normalizedChoice, set.Source)
+	if set.Source == types.RelayFormatGemini && set.Choice != nil && set.Choice.Mode == ChoiceOpaque {
+		var config dto.FunctionCallingConfig
+		if kitutil.Unmarshal(set.Choice.Raw, &config) == nil && strings.EqualFold(string(config.Mode), "VALIDATED") {
+			// Preserve the allowlist without forcing a call. Responses cannot
+			// promise Gemini's argument validation for arbitrary schemas.
+			set.Choice = &Choice{Mode: ChoiceAuto, AllowedNames: config.AllowedFunctionNames}
+			diagnostics = append(diagnostics, semanticLoss("toolConfig.functionCallingConfig.mode", "validated_tool_choice_approximated", "Responses cannot guarantee Gemini VALIDATED argument validation"))
+		}
+	}
+	choice, choiceDiagnostics, err := encodeOpenAIResponsesChoice(set.Choice, set.Source)
 	if err != nil {
 		return nil, diagnostics, err
 	}
@@ -533,7 +545,6 @@ func attachOpenAIResponsesRequest(request any, set Set, options *convmeta.Option
 	if set.ParallelAllowed != nil {
 		target.ParallelToolCalls, _ = kitutil.Marshal(*set.ParallelAllowed)
 	}
-	diagnostics = append(diagnostics, allowedChoiceDiagnostics...)
 	diagnostics = append(diagnostics, choiceDiagnostics...)
 	return target, diagnostics, nil
 }
@@ -880,22 +891,31 @@ func rebuildGeminiToolGroups(definitions []Definition) ([]map[string]any, error)
 	return tools, nil
 }
 
-func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, set Set) ([]types.ConversionDiagnostic, error) {
-	if len(set.History) == 0 {
-		return nil, nil
-	}
-	input, err := responsesInputItems(target.Input)
+// ClaudeHostedResponsesInput resolves results against their calls before the
+// direct converter interleaves them with ordinary text and client-side tools.
+func ClaudeHostedResponsesInput(messages []dto.ClaudeMessage, policy types.ConversionLossPolicy) (map[[2]int]map[string]any, []types.ConversionDiagnostic, error) {
+	_, history, err := extractClaudeHostedHistory(messages)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	itemsBySourceIndex := make(map[int][]map[string]any)
-	mixedBySourceIndex := make(map[int]bool)
+	items := make(map[[2]int]map[string]any, len(history))
+	diagnostics, err := renderResponsesHistory(Set{Source: types.RelayFormatClaude, History: history}, func(h HostedHistoryItem, item map[string]any) {
+		items[[2]int{h.MessageIndex, h.BlockIndex}] = item
+	})
+	if err != nil {
+		return nil, diagnostics, err
+	}
+	for i := range diagnostics {
+		diagnostics[i].From = types.RelayFormatClaude
+		diagnostics[i].To = types.RelayFormatOpenAIResponses
+	}
+	return items, diagnostics, types.RejectConversionLoss(policy, diagnostics)
+}
+
+func renderResponsesHistory(set Set, emit func(HostedHistoryItem, map[string]any)) ([]types.ConversionDiagnostic, error) {
 	convertedByID := make(map[string]map[string]any)
 	var diagnostics []types.ConversionDiagnostic
 	for index, history := range set.History {
-		if history.MessageHasRegular {
-			mixedBySourceIndex[history.MessageIndex] = true
-		}
 		var item map[string]any
 		if set.Source == types.RelayFormatOpenAIResponses && len(history.Raw) > 0 {
 			if err := kitutil.Unmarshal(history.Raw, &item); err != nil {
@@ -915,7 +935,7 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 			if id == "" {
 				id = history.CallID
 			}
-			if strings.HasSuffix(history.NativeType, "_tool_result") || history.NativeType == "mcp_tool_result" {
+			if strings.HasSuffix(history.NativeType, "_tool_result") {
 				if call, exists := convertedByID[history.CallID]; exists {
 					failed := history.Status == "failed"
 					if failed {
@@ -969,6 +989,8 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 					}
 					continue
 				}
+				diagnostics = append(diagnostics, semanticLoss(fmt.Sprintf("hosted_history[%d]", index), "hosted_tool_result_unmatched", "hosted tool result has no matching call"))
+				continue
 			}
 			item = map[string]any{
 				"type":   outputType,
@@ -1027,6 +1049,7 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 					failed := history.Status == "failed"
 					var encoded json.RawMessage
 					var normalized bool
+					var err error
 					if failed {
 						encoded, normalized, err = responsesMCPErrorFromClaudeContent(history.Results, "")
 					} else {
@@ -1071,7 +1094,35 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 				convertedByID[id] = item
 			}
 		}
+		emit(history, item)
+	}
+	if len(convertedByID) > 0 {
+		diagnostics = append(diagnostics, presentationLoss(
+			"input", "hosted_tool_history_approximated",
+			"hosted-tool continuation state is preserved, but provider-specific item fields may differ",
+		))
+	}
+	return diagnostics, nil
+}
+
+func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, set Set) ([]types.ConversionDiagnostic, error) {
+	if len(set.History) == 0 {
+		return nil, nil
+	}
+	input, err := responsesInputItems(target.Input)
+	if err != nil {
+		return nil, err
+	}
+	itemsBySourceIndex := make(map[int][]map[string]any)
+	mixedBySourceIndex := make(map[int]bool)
+	diagnostics, err := renderResponsesHistory(set, func(history HostedHistoryItem, item map[string]any) {
 		itemsBySourceIndex[history.MessageIndex] = append(itemsBySourceIndex[history.MessageIndex], item)
+		if history.MessageHasRegular {
+			mixedBySourceIndex[history.MessageIndex] = true
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	if len(itemsBySourceIndex) == 0 {
 		if len(diagnostics) > 0 {
@@ -1115,11 +1166,6 @@ func appendHostedHistoryToOpenAIResponses(target *dto.OpenAIResponsesRequest, se
 		return nil, err
 	}
 	target.Input = encoded
-	diagnostics = append(diagnostics, presentationLoss(
-		"input",
-		"hosted_tool_history_approximated",
-		"hosted-tool continuation state is preserved, but provider-specific item fields may differ",
-	))
 	return diagnostics, nil
 }
 
@@ -1591,7 +1637,15 @@ func encodeOpenAIResponsesChoice(choice *Choice, source types.RelayFormat) (json
 	var value any
 	switch choice.Mode {
 	case ChoiceAuto, ChoiceNone, ChoiceRequired:
-		value = string(choice.Mode)
+		if len(choice.AllowedNames) == 0 {
+			value = string(choice.Mode)
+			break
+		}
+		tools := make([]map[string]string, 0, len(choice.AllowedNames))
+		for _, name := range choice.AllowedNames {
+			tools = append(tools, map[string]string{"type": "function", "name": name})
+		}
+		value = map[string]any{"type": "allowed_tools", "mode": string(choice.Mode), "tools": tools}
 	case ChoiceNamed:
 		if len(choice.Raw) > 0 && choice.NativeType != "" {
 			return append(json.RawMessage(nil), choice.Raw...), nil, nil
@@ -1611,7 +1665,8 @@ func encodeOpenAIResponsesChoice(choice *Choice, source types.RelayFormat) (json
 			return nil, []types.ConversionDiagnostic{semanticLoss("tool_choice", "unsupported_tool_choice", "OpenAI Responses has no verified hosted tool-choice mapping")}, nil
 		}
 	case ChoiceOpaque:
-		if source == types.RelayFormatOpenAIResponses && len(choice.Raw) > 0 {
+		if len(choice.Raw) > 0 && (source == types.RelayFormatOpenAIResponses ||
+			(source == types.RelayFormatOpenAI && choice.NativeType == "allowed_tools")) {
 			return append(json.RawMessage(nil), choice.Raw...), nil, nil
 		}
 		return nil, []types.ConversionDiagnostic{semanticLoss("tool_choice", "unsupported_tool_choice", "OpenAI Responses cannot reconstruct the source complex tool choice")}, nil

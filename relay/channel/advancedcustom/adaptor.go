@@ -349,10 +349,6 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	case relayconvert.ConverterOpenAIChatToOpenAIResponses,
 		relayconvert.ConverterClaudeMessagesToOpenAIResponses,
 		relayconvert.ConverterGeminiContentToOpenAIResponses:
-		// These handlers convert the Responses upstream into info.RelayFormat.
-		if info.IsStream {
-			return openai.OaiResponsesToChatStreamHandler(c, info, resp)
-		}
 		return openai.OaiResponsesToChatHandler(c, info, resp)
 	case relayconvert.ConverterOpenAIResponsesToOpenAIChat:
 		if info.IsStream {

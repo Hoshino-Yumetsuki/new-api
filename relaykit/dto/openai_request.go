@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -255,6 +256,9 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 			}
 		}
 		// Assistant tool calls replayed in agent loops are part of the prompt.
+		if fn := message.FunctionCall; fn != nil {
+			texts = append(texts, fn.Name, fn.Arguments)
+		}
 		for _, toolCall := range message.ParseToolCalls() {
 			if len(toolCall.Custom) > 0 {
 				texts = append(texts, string(toolCall.Custom))
@@ -506,7 +510,7 @@ type StreamOptions struct {
 	IncludeUsage bool `json:"include_usage,omitempty"`
 	// IncludeObfuscation is only for /v1/responses stream payload.
 	// This field is filtered by default and can be enabled via channel setting allow_include_obfuscation.
-	IncludeObfuscation bool `json:"include_obfuscation,omitempty"`
+	IncludeObfuscation *bool `json:"include_obfuscation,omitempty"`
 	// ContinuousUsageStats is a vLLM stream_options extension that emits
 	// usage on intermediate chunks. Optional so an explicit false is kept.
 	// ContinuousUsageStats *bool `json:"continuous_usage_stats,omitempty"`
@@ -540,14 +544,15 @@ func (r *GeneralOpenAIRequest) ParseInput() []string {
 }
 
 type Message struct {
-	Role             string          `json:"role"`
-	Content          any             `json:"content"`
-	Name             *string         `json:"name,omitempty"`
-	Prefix           *bool           `json:"prefix,omitempty"`
-	ReasoningContent *string         `json:"reasoning_content,omitempty"`
-	Reasoning        *string         `json:"reasoning,omitempty"`
-	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
-	ToolCallId       string          `json:"tool_call_id,omitempty"`
+	Role             string           `json:"role"`
+	Content          any              `json:"content"`
+	Name             *string          `json:"name,omitempty"`
+	Prefix           *bool            `json:"prefix,omitempty"`
+	ReasoningContent *string          `json:"reasoning_content,omitempty"`
+	Reasoning        *string          `json:"reasoning,omitempty"`
+	ToolCalls        json.RawMessage  `json:"tool_calls,omitempty"`
+	FunctionCall     *FunctionRequest `json:"function_call,omitempty"`
+	ToolCallId       string           `json:"tool_call_id,omitempty"`
 	// Tools carries Kimi K3 dynamic tool loading declarations on a system message.
 	// Same shape as the top-level tools array; passthrough-only for OpenAI-compatible upstreams.
 	Tools json.RawMessage `json:"tools,omitempty"`
@@ -609,7 +614,7 @@ func (m *MediaContent) GetFile() *MessageFile {
 		}
 		if itemMap, ok := m.File.(map[string]any); ok {
 			out := &MessageFile{
-				FileName: kitutil.Interface2String(itemMap["file_name"]),
+				FileName: cmp.Or(kitutil.Interface2String(itemMap["filename"]), kitutil.Interface2String(itemMap["file_name"])),
 				FileData: kitutil.Interface2String(itemMap["file_data"]),
 				FileId:   kitutil.Interface2String(itemMap["file_id"]),
 			}
@@ -689,6 +694,8 @@ type MessageFile struct {
 	FileName string `json:"filename,omitempty"`
 	FileData string `json:"file_data,omitempty"`
 	FileId   string `json:"file_id,omitempty"`
+	// Only the in-memory Gemini → Chat → Responses bridge can carry a URL here.
+	FileURL string `json:"-"`
 }
 
 type MessageVideoUrl struct {

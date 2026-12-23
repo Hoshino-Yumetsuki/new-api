@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -11,18 +12,140 @@ import (
 	"github.com/QuantumNous/new-api/tokenkit"
 )
 
+// ResponsesToolUsage reconciles output_item.done with the final snapshot.
+// Keep only call identities, not tool arguments or image payloads. Commit after
+// conversion succeeds so an attempt that can be retried leaves no charges.
+type ResponsesToolUsage struct {
+	images    relaycommon.ImageGenerationCallCounter
+	calls     []responsesToolCall
+	ids       map[string]struct{}
+	indexes   map[int]responsesToolIdentity
+	anonymous map[responsesToolCall]int
+	vendor    map[string]int
+	terminal  bool
+}
+
+type responsesToolCall struct {
+	kind, name string
+}
+
+type responsesToolIdentity struct {
+	call responsesToolCall
+	id   string
+}
+
+func (u *ResponsesToolUsage) observeItem(item *dto.ResponsesOutput, index *int, itemID string) {
+	if item == nil {
+		return
+	}
+	switch item.Type {
+	case dto.ResponsesOutputTypeImageGenerationCall:
+		u.images.Observe(item, index)
+		return
+	case dto.BuildInCallWebSearchCall, dto.BuildInCallFileSearchCall:
+	case dto.BuildInCallFunctionCall:
+		if item.Name == "" {
+			return
+		}
+	default:
+		return
+	}
+	call := responsesToolCall{item.Type, item.Name}
+	id := cmp.Or(item.ID, itemID, item.CallId)
+	if id != "" {
+		if u.ids == nil {
+			u.ids = make(map[string]struct{})
+		}
+		seen := false
+		for _, alias := range [...]string{item.ID, itemID, item.CallId} {
+			if alias == "" {
+				continue
+			}
+			if _, ok := u.ids[alias]; ok {
+				seen = true
+			}
+		}
+		for _, alias := range [...]string{item.ID, itemID, item.CallId} {
+			if alias != "" {
+				u.ids[alias] = struct{}{}
+			}
+		}
+		if seen {
+			return
+		}
+	}
+	if index != nil && *index >= 0 {
+		// A partial final snapshot may be reindexed. Distinct IDs always win.
+		if prev, ok := u.indexes[*index]; ok && prev.call == call && (prev.id == "" || id == "") {
+			return
+		}
+		if !u.terminal {
+			if u.indexes == nil {
+				u.indexes = make(map[int]responsesToolIdentity)
+			}
+			u.indexes[*index] = responsesToolIdentity{call: call, id: id}
+		}
+	} else if id == "" {
+		if u.anonymous == nil {
+			u.anonymous = make(map[responsesToolCall]int)
+		}
+		u.anonymous[call]++
+	}
+	if u.terminal && u.anonymous[call] > 0 {
+		u.anonymous[call]--
+		return
+	}
+	u.calls = append(u.calls, call)
+}
+
+func (u *ResponsesToolUsage) Observe(info *relaycommon.RelayInfo, event *dto.ResponsesStreamResponse, raw []byte) {
+	if u.terminal {
+		return
+	}
+	switch event.Type {
+	case dto.ResponsesOutputTypeItemDone:
+		u.observeItem(event.Item, event.OutputIndex, event.ItemID)
+	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		u.terminal = true
+		if event.Response != nil {
+			for i := range event.Response.Output {
+				u.observeItem(&event.Response.Output[i], &i, "")
+			}
+		}
+		if info.VendorToolUsage != nil && len(raw) != 0 {
+			u.vendor = info.VendorToolUsage(raw)
+		}
+	}
+}
+
+func (u *ResponsesToolUsage) Commit(info *relaycommon.RelayInfo) {
+	for _, call := range u.calls {
+		info.CountBillableToolCall(call.kind, call.name)
+	}
+	for key, count := range u.vendor {
+		info.SetBillableToolCount(key, count)
+	}
+	u.images.Commit(info)
+}
+
+// ApplyResponsesToolUsage handles a complete, non-streaming Responses body.
+func ApplyResponsesToolUsage(info *relaycommon.RelayInfo, response *dto.OpenAIResponsesResponse, raw []byte) {
+	var tools ResponsesToolUsage
+	tools.Observe(info, &dto.ResponsesStreamResponse{Type: "response.completed", Response: response}, raw)
+	tools.Commit(info)
+}
+
 // ResponsesUsageAccumulator owns the accounting facts for one Responses stream.
 // HTTP SSE and WebSocket transports feed the same events into it, then settle
 // Finish's usage through the normal text billing path, including interrupted
 // streams. Observe and Finish must be called by the same stream owner.
 type ResponsesUsageAccumulator struct {
-	info           *relaycommon.RelayInfo
-	usage          *dto.Usage
-	outputText     strings.Builder
-	imageCounter   relaycommon.ImageGenerationCallCounter
-	imageCommitted bool
-	started        bool
-	finished       bool
+	info       *relaycommon.RelayInfo
+	usage      *dto.Usage
+	outputText strings.Builder
+	tools      ResponsesToolUsage
+	started    bool
+	finished   bool
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
@@ -40,6 +163,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	}
 	a.started = true
 	ObserveResponsesOutcome(a.info, event)
+	a.tools.Observe(a.info, event, raw)
 	switch event.Type {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 		if event.Response != nil {
@@ -49,39 +173,11 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 				a.outputText.WriteString(relayconvert.ExtractOutputTextFromResponses(event.Response))
 			}
 		}
-		// Vendor counts are cumulative on the terminal event and replace the
-		// web_search_call items counted from output_item.done.
-		a.info.ApplyVendorToolUsage(raw)
-		if a.imageCommitted {
-			return
-		}
-		// Images that completed before any terminal, failed ones included,
-		// were delivered and stay billable; Observe still skips unfinished
-		// image items.
-		if event.Response != nil {
-			for i := range event.Response.Output {
-				a.imageCounter.Observe(&event.Response.Output[i], &i)
-			}
-		}
-		a.imageCounter.Commit(a.info)
-		a.imageCommitted = true
 	case "response.output_text.delta", "response.function_call_arguments.delta",
 		"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
 		// Every delta kind here is generated output that upstream bills as
 		// output tokens, so all of them feed the missing-usage estimate.
 		a.outputText.WriteString(event.Delta)
-	case dto.ResponsesOutputTypeItemDone:
-		if event.Item == nil {
-			return
-		}
-		switch event.Item.Type {
-		case dto.BuildInCallWebSearchCall, dto.BuildInCallFileSearchCall, dto.BuildInCallFunctionCall:
-			a.info.CountBillableToolCall(event.Item.Type, event.Item.Name)
-		case dto.ResponsesOutputTypeImageGenerationCall:
-			if !a.imageCommitted {
-				a.imageCounter.Observe(event.Item, event.OutputIndex)
-			}
-		}
 	}
 }
 
@@ -90,12 +186,8 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 		return a.usage
 	}
 	a.finished = true
-	// A final image item can already have reached the client before the stream
-	// disconnects, so completed tool usage is retained even without a terminal.
-	if !a.imageCommitted {
-		a.imageCounter.Commit(a.info)
-		a.imageCommitted = true
-	}
+	// Keep completed calls even if the stream disconnected before its terminal.
+	a.tools.Commit(a.info)
 	if a.usage.CompletionTokens == 0 {
 		if output := a.outputText.String(); output != "" {
 			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)

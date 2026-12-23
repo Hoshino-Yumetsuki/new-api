@@ -64,6 +64,27 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	return nil
 }
 
+// RequiresChatCompletions reports whether one of the mapped gateway aliases
+// needs xAI's legacy Chat request fields rather than a native Responses model ID.
+func RequiresChatCompletions(info *relaycommon.RelayInfo) bool {
+	return strings.HasSuffix(info.UpstreamModelName, "-search") ||
+		chatReasoningEffort(info.OriginModelName, info.UpstreamModelName) != ""
+}
+
+func chatReasoningEffort(origin, model string) string {
+	if !strings.HasPrefix(model, "grok-3-mini") || model_setting.ShouldPreserveThinkingSuffix(origin) || model_setting.ShouldPreserveThinkingSuffix(model) {
+		return ""
+	}
+	switch {
+	case strings.HasSuffix(model, "-high"):
+		return "high"
+	case strings.HasSuffix(model, "-low"):
+		return "low"
+	default:
+		return ""
+	}
+}
+
 func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) (any, error) {
 	if request == nil {
 		return nil, errors.New("request is nil")
@@ -82,13 +103,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			request.MaxCompletionTokens = request.MaxTokens
 			request.MaxTokens = nil
 		}
-		preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) || model_setting.ShouldPreserveThinkingSuffix(request.Model)
-		if !preserveSuffix && strings.HasSuffix(request.Model, "-high") {
-			request.ReasoningEffort = "high"
-			request.Model = strings.TrimSuffix(request.Model, "-high")
-		} else if !preserveSuffix && strings.HasSuffix(request.Model, "-low") {
-			request.ReasoningEffort = "low"
-			request.Model = strings.TrimSuffix(request.Model, "-low")
+		if effort := chatReasoningEffort(info.OriginModelName, request.Model); effort != "" {
+			request.ReasoningEffort = effort
+			request.Model = strings.TrimSuffix(request.Model, "-"+effort)
 		}
 		info.SetReasoningEffort(request.ReasoningEffort)
 		info.UpstreamModelName = request.Model

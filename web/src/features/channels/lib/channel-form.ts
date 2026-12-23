@@ -22,6 +22,7 @@ import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
+  CHANNEL_TYPE_OPENAI,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
@@ -263,6 +264,7 @@ export const channelFormSchema = z
     key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
     // Channel extra settings (stored in setting JSON, not sent directly)
     force_format: z.boolean().optional(),
+    prefer_responses: z.boolean().optional(),
     thinking_to_content: z.boolean().optional(),
     proxy: z
       .string()
@@ -473,6 +475,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   key_mode: 'append',
   // Channel extra settings
   force_format: false,
+  prefer_responses: false,
   thinking_to_content: false,
   proxy: '',
   http_protocol: HTTP_PROTOCOL_AUTO,
@@ -526,6 +529,7 @@ export function transformChannelToFormDefaults(
     task_extend_plugin_keys: [] as string[],
     request_plugins: [] as string[],
     force_format: false,
+    prefer_responses: false,
     thinking_to_content: false,
     proxy: '',
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
@@ -554,6 +558,9 @@ export function transformChannelToFormDefaults(
             )
           : [],
         force_format: parsed.force_format || false,
+        prefer_responses:
+          channel.type === CHANNEL_TYPE_OPENAI &&
+          parsed.prefer_responses === true,
         thinking_to_content: parsed.thinking_to_content || false,
         proxy: parsed.proxy || '',
         http_protocol: protocol,
@@ -717,6 +724,10 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       ? formData.request_plugins
       : undefined,
     force_format: formData.force_format || false,
+    prefer_responses:
+      formData.type === CHANNEL_TYPE_OPENAI
+        ? formData.prefer_responses === true
+        : undefined,
     thinking_to_content: formData.thinking_to_content || false,
     proxy: formData.proxy?.trim() || '',
     pass_through_body_enabled: formData.pass_through_body_enabled === true,

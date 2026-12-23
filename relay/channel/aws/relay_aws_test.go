@@ -471,6 +471,8 @@ func TestAwsStreamHandlerUsesFinalUpstreamUsage(t *testing.T) {
 		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":423}}`,
 		`{"type":"message_stop"}`,
 	}
+	upstream, holdOpen := io.Pipe()
+	t.Cleanup(func() { _ = holdOpen.Close() })
 	client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
 		var body bytes.Buffer
 		for _, event := range events {
@@ -478,11 +480,18 @@ func TestAwsStreamHandlerUsesFinalUpstreamUsage(t *testing.T) {
 				return nil, err
 			}
 		}
-		return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		// Bedrock may not close the transport immediately after message_stop.
+		bodyWithTail := struct {
+			io.Reader
+			io.Closer
+		}{Reader: io.MultiReader(&body, upstream), Closer: upstream}
+		return newAwsStreamResponse(request, bodyWithTail), nil
 	}))
 	adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
 	recorder := httptest.NewRecorder()
-	c := newAwsTestContext(recorder, context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c := newAwsTestContext(recorder, ctx)
 
 	info := newAwsTestRelayInfo()
 	handlerErr, usage := awsStreamHandler(c, info, adaptor)
@@ -491,6 +500,7 @@ func TestAwsStreamHandlerUsesFinalUpstreamUsage(t *testing.T) {
 	service.MarkRequestPolicySuccess(c, info.StreamStatus)
 	assert.True(t, service.RequestPolicy(c).Successful)
 	assert.Equal(t, "completed", info.StreamStatus.ResponseOutcome())
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
 	require.NotNil(t, usage)
 	require.NotNil(t, usage.BillingUsage)
 	require.NotNil(t, usage.BillingUsage.ClaudeUsage)

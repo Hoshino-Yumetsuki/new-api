@@ -1279,6 +1279,141 @@ func mustMarshalRequestJSON(t *testing.T, value any) []byte {
 	return raw
 }
 
+func TestConvertRequestGeminiToResponsesPreservesToolHistoryAndControls(t *testing.T) {
+	var req dto.GeminiChatRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"systemInstruction":{"parts":[{"text":"system rules"}]},
+		"contents":[
+			{"role":"user","parts":[{"text":"Check these"}]},
+			{"role":"model","parts":[
+				{"functionCall":{"name":"first"}},
+				{"functionCall":{"id":"call_1","name":"second","args":{"q":"x"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"id":"call_1","name":"second","response":{"result":2}}},
+				{"functionResponse":{"name":"first","response":{"result":1}}}
+			]}
+		],
+		"tools":{"functionDeclarations":[{"name":"first"},{"name":"second"},{"name":"third"}]},
+		"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["second","first"]}},
+		"generationConfig":{
+			"temperature":0,"maxOutputTokens":64,"presencePenalty":0,"frequencyPenalty":0.5,
+			"responseMimeType":"application/json",
+			"responseJsonSchema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}}
+		}
+	}`), &req))
+	result, err := ConvertRequest(context.Background(), &convmeta.Values{
+		UpstreamModelName: "gpt-4o", ChannelMetaAttached: true, IsStream: true,
+		Options: &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicySafe},
+	}, types.RelayFormatOpenAIResponses, &req)
+	require.NoError(t, err)
+	got := result.Value.(*dto.OpenAIResponsesRequest)
+	require.NotNil(t, got.Stream)
+	assert.True(t, *got.Stream)
+	require.NotNil(t, got.Temperature)
+	assert.Zero(t, *got.Temperature)
+	require.NotNil(t, got.MaxOutputTokens)
+	assert.Equal(t, uint(64), *got.MaxOutputTokens)
+	assert.JSONEq(t, `0`, string(got.PresencePenalty))
+	assert.JSONEq(t, `0.5`, string(got.FrequencyPenalty))
+	assert.JSONEq(t, `"system rules"`, string(got.Instructions))
+	assert.JSONEq(t, `[
+		{"role":"user","content":"Check these"},
+		{"type":"function_call","name":"first","call_id":"call_2","arguments":"{}"},
+		{"type":"function_call","name":"second","call_id":"call_1","arguments":"{\"q\":\"x\"}"},
+		{"type":"function_call_output","call_id":"call_1","output":"{\"result\":2}"},
+		{"type":"function_call_output","call_id":"call_2","output":"{\"result\":1}"}
+	]`, string(got.Input))
+	assert.JSONEq(t, `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"second"},{"type":"function","name":"first"}]}`, string(got.ToolChoice))
+	assert.JSONEq(t, `{"format":{"type":"json_schema","name":"gemini_response","strict":false,"schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}}}}`, string(got.Text))
+	assert.Contains(t, string(got.Text), `"properties":{"z":{"type":"string"},"a":{"type":"string"}}`)
+}
+
+func TestConvertRequestGeminiToResponsesPreservesMultimodalResults(t *testing.T) {
+	var req dto.GeminiChatRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"contents":[
+			{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"https://example.test/doc.pdf"}}]},
+			{"role":"model","parts":[{"functionCall":{"id":"screen_1","name":"capture"}}]},
+			{"role":"user","parts":[{"functionResponse":{"id":"screen_1","name":"capture","response":{"ok":true},"parts":[
+				{"inlineData":{"mimeType":"image/png","data":"aW1n"}},
+				{"fileData":{"mimeType":"application/pdf","fileUri":"https://example.test/result.pdf"}}
+			]}}]}
+		],
+		"tools":[{"functionDeclarations":[{"name":"capture"},{"name":"other"}]}],
+		"toolConfig":{"functionCallingConfig":{"mode":"VALIDATED","allowedFunctionNames":["capture"]}}
+	}`), &req))
+	info := &convmeta.Values{UpstreamModelName: "gpt-4o", ChannelMetaAttached: true}
+	result, err := ConvertRequest(nil, info, types.RelayFormatOpenAIResponses, &req)
+	require.NoError(t, err)
+	got := result.Value.(*dto.OpenAIResponsesRequest)
+	assert.JSONEq(t, `[
+		{"role":"user","content":[{"type":"input_file","file_url":"https://example.test/doc.pdf"}]},
+		{"type":"function_call","name":"capture","call_id":"screen_1","arguments":"{}"},
+		{"type":"function_call_output","call_id":"screen_1","output":[
+			{"type":"input_text","text":"{\"ok\":true}"},
+			{"type":"input_image","image_url":"data:image/png;base64,aW1n","detail":"auto"},
+			{"type":"input_file","file_url":"https://example.test/result.pdf"}
+		]}
+	]`, string(got.Input))
+	assert.JSONEq(t, `{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"capture"}]}`, string(got.ToolChoice))
+	assert.True(t, hasConversionDiagnosticCode(result.Diagnostics, "validated_tool_choice_approximated"))
+	info.Options = &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicySafe}
+	_, err = ConvertRequest(nil, info, types.RelayFormatOpenAIResponses, &req)
+	var loss *types.ConversionLossError
+	require.ErrorAs(t, err, &loss)
+	assert.True(t, hasConversionDiagnosticCode(loss.Diagnostics, "validated_tool_choice_approximated"))
+}
+
+func TestConvertRequestChatToResponsesLegacyFunctionHistory(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"gpt-4o","messages":[
+			{"role":"assistant","content":null,"function_call":{"name":"first","arguments":"{\"n\":42}"}},
+			{"role":"function","name":"first","content":"done"},
+			{"role":"assistant","content":"checking","tool_calls":[{"id":"call_legacy_1","type":"function","function":{"name":"second","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"call_legacy_1","content":"result"}
+		]
+	}`), &req))
+	result, err := ConvertRequest(nil, nil, types.RelayFormatOpenAIResponses, &req)
+	require.NoError(t, err)
+	got := result.Value.(*dto.OpenAIResponsesRequest)
+	assert.JSONEq(t, `[
+		{"type":"function_call","name":"first","call_id":"call_legacy_2","arguments":"{\"n\":42}"},
+		{"type":"function_call_output","call_id":"call_legacy_2","output":"done"},
+		{"role":"assistant","content":"checking"},
+		{"type":"function_call","name":"second","call_id":"call_legacy_1","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_legacy_1","output":"result"}
+	]`, string(got.Input))
+}
+
+func TestConvertRequestChatToResponsesPreservesAllowedToolsAndStrictness(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"gpt-4o","messages":[{"role":"user","content":"hello"}],
+		"tools":[
+			{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"limit":{"type":"integer"}}}}},
+			{"type":"function","function":{"name":"now","strict":true,"parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+			{"type":"custom","custom":{"name":"patch","format":{"type":"text"}}}
+		],
+		"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[
+			{"type":"function","function":{"name":"lookup"}},
+			{"type":"custom","custom":{"name":"patch"}}
+		]}}
+	}`), &req))
+	result, err := ConvertRequest(context.Background(), &convmeta.Values{
+		Options: &convmeta.Options{ToolLossPolicy: types.ConversionLossPolicySafe},
+	}, types.RelayFormatOpenAIResponses, &req)
+	require.NoError(t, err)
+	got := result.Value.(*dto.OpenAIResponsesRequest)
+	assert.JSONEq(t, `{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"lookup"},{"type":"custom","name":"patch"}]}`, string(got.ToolChoice))
+	assert.JSONEq(t, `[
+		{"type":"function","name":"lookup","strict":false,"parameters":{"type":"object","properties":{"limit":{"type":"integer"}}}},
+		{"type":"function","name":"now","strict":true,"parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}},
+		{"type":"custom","name":"patch","format":{"type":"text"}}
+	]`, string(got.Tools))
+}
+
 func TestGeminiToOpenAIChatPreservesTextAlongsideToolCalls(t *testing.T) {
 	const text = "I will check the weather."
 	call := dto.GeminiPart{FunctionCall: &dto.FunctionCall{

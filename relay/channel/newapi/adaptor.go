@@ -40,6 +40,9 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	channel.SetupApiRequestHeader(info, c, req)
 	req.Set("Authorization", "Bearer "+info.ApiKey)
 
+	if info.RelayMode == relayconstant.RelayModeResponses {
+		return nil
+	}
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:
 		req.Set("x-api-key", info.ApiKey)

@@ -320,8 +320,10 @@ func TestAliResponsesWebSearchUsage(t *testing.T) {
 	} {
 		info := &relaycommon.RelayInfo{
 			RelayMode:   constant.RelayModeResponses,
-			RelayFormat: types.RelayFormatOpenAIResponses,
-			ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://dashscope.invalid"},
+			RelayFormat: types.RelayFormatClaude,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelBaseUrl: "https://dashscope.invalid", UpstreamModelName: "qwen3.8-flash",
+			},
 		}
 		adaptor := &Adaptor{}
 		adaptor.Init(info)

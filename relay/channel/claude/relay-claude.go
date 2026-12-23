@@ -91,8 +91,9 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 // estimate. A converter can buffer or drop a whole Claude content block.
 type Stream struct {
 	*ClaudeResponseInfo
-	started   bool
-	hasOutput bool
+	started         bool
+	hasOutput       bool
+	chatWriteFailed bool
 }
 
 func NewStream(c *gin.Context, info *relaycommon.RelayInfo) *Stream {
@@ -177,6 +178,7 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 			return nil
 		}
 		if err := helper.ObjectData(c, response); err != nil {
+			s.chatWriteFailed = true
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
 		s.started = true
@@ -321,6 +323,16 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
 // Finish handles a Claude or Bedrock stream exactly once. Once an event
 // reaches the client, retrying would splice a second message into the first.
 func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
+	clientGone := c.Request.Context().Err() != nil
+	if info.RelayFormat == types.RelayFormatOpenAI && streamErr == nil && !clientGone &&
+		!info.StreamStatus.EndedWithoutEvent() && info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeCompleted) {
+		// A finish reason in message_delta is not proof that the stream reached message_stop.
+		streamErr = types.NewOpenAIError(fmt.Errorf("Claude stream ended before message_stop"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), string(streamErr.GetErrorType()), streamErr.StatusCode)
+		if !s.UsageReceived && !s.Done {
+			return nil, streamErr // Do not charge an estimate for an unmetered truncated stream.
+		}
+	}
 	if streamErr != nil {
 		if !s.started {
 			return nil, streamErr
@@ -330,7 +342,9 @@ func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *
 			return nil, streamErr
 		}
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		helper.StreamErrorData(c, info.RelayFormat, streamErr)
+		if !s.chatWriteFailed {
+			helper.StreamErrorData(c, info.RelayFormat, streamErr)
+		}
 		completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
 		return s.Usage, nil
 	}
@@ -343,15 +357,26 @@ func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
+		if clientGone {
+			break
+		}
+		var err error
 		if info.ShouldIncludeUsage {
 			openAIUsage := buildOpenAIStyleUsageFromClaudeUsage(s.Usage)
-			response := helper.GenerateFinalUsageResponse(s.ResponseId, s.Created, info.UpstreamModelName, openAIUsage)
-			err := helper.ObjectData(c, response)
-			if err != nil {
-				common.SysLog(common.LogText("send final response failed: %s", err.Error()))
-			}
+			response := helper.GenerateFinalUsageResponse(s.ResponseId, s.Created, s.Model, openAIUsage)
+			err = helper.ObjectData(c, response)
 		}
-		helper.Done(c)
+		if err == nil {
+			err = helper.StringData(c, "[DONE]")
+		}
+		if err != nil {
+			writeErr := types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			info.StreamStatus.MarkFailed(string(writeErr.GetErrorCode()), string(writeErr.GetErrorType()), writeErr.StatusCode)
+			if !s.hasOutput {
+				return nil, writeErr
+			}
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
 	case types.RelayFormatGemini:
 		state, err := claudeToGeminiStreamState(info)
 		if err != nil {

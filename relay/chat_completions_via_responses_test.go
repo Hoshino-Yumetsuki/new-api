@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,9 +14,11 @@ import (
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -75,23 +78,53 @@ func TestPrepareResponsesRequestRetainsConvertedAdaptor(t *testing.T) {
 	assert.Equal(t, []relaytypes.RelayFormat{relaytypes.RelayFormatOpenAIResponses, relaytypes.RelayFormatOpenAI}, info.RequestConversionChain)
 }
 
-func TestIsResponsesEventStreamContentType(t *testing.T) {
-	tests := []struct {
-		name        string
-		contentType string
-		want        bool
-	}{
-		{name: "plain", contentType: "text/event-stream", want: true},
-		{name: "mixed case with charset", contentType: "Text/Event-Stream; charset=utf-8", want: true},
-		{name: "json", contentType: "application/json", want: false},
-		{name: "empty", contentType: "", want: false},
+func TestResponsesUpstreamPolicy(t *testing.T) {
+	global := model_setting.GetGlobalSettings()
+	oldPolicy, oldPass := global.ChatCompletionsToResponsesPolicy, global.PassThroughRequestEnabled
+	t.Cleanup(func() { global.ChatCompletionsToResponsesPolicy, global.PassThroughRequestEnabled = oldPolicy, oldPass })
+	global.PassThroughRequestEnabled = false
+	policy := model_setting.ChatCompletionsToResponsesPolicy{ChannelIDs: []int{42}, ModelPatterns: []string{"[", "^alias$"}}
+	global.ChatCompletionsToResponsesPolicy = policy
+	info := &relaycommon.RelayInfo{OriginModelName: "alias", ChannelMeta: &relaycommon.ChannelMeta{
+		ChannelId: 42, ChannelType: constant.ChannelTypeOpenAI, ApiType: constant.APITypeOpenAI, UpstreamModelName: "mapped",
+	}}
+	assert.False(t, useResponsesUpstream(info))
+	info.ChannelSetting.PreferResponses = true
+	assert.True(t, useResponsesUpstream(info), "channel takes precedence over disabled global policy")
+	policy.Enabled = true
+	global.ChatCompletionsToResponsesPolicy = policy
+	info.ChannelId = 17
+	info.OriginModelName = "unmatched"
+	assert.True(t, useResponsesUpstream(info), "channel bypasses both JSON filters")
+	info.ChannelSetting.PassThroughBodyEnabled = true
+	assert.False(t, useResponsesUpstream(info))
+	info.ChannelSetting.PassThroughBodyEnabled = false
+	global.PassThroughRequestEnabled = true
+	assert.False(t, useResponsesUpstream(info))
+	global.PassThroughRequestEnabled = false
+	info.ChannelSetting.PreferResponses = false
+	assert.False(t, useResponsesUpstream(info))
+	info.ChannelId = 42
+	assert.False(t, useResponsesUpstream(info))
+	info.OriginModelName = "alias"
+	assert.True(t, useResponsesUpstream(info), "JSON matches the original model, not its mapping")
+	info.ChannelType, info.ApiType = constant.ChannelTypeAli, constant.APITypeAli
+	assert.True(t, useResponsesUpstream(info))
+	info.ChannelSetting.PreferResponses, info.ChannelId = true, 17
+	assert.False(t, useResponsesUpstream(info), "a stale OpenAI flag must not affect other providers")
+	info.ChannelId = 42
+	for _, api := range []int{constant.APITypeAnthropic, constant.APITypeAws, constant.APITypeAdvancedCustom, constant.APITypeProviderPlugin} {
+		info.ApiType = api
+		assert.False(t, useResponsesUpstream(info), "do not bypass adaptor-specific routing for API %d", api)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, isResponsesEventStreamContentType(tt.contentType))
-		})
-	}
+	info.ApiType, info.UpstreamModelName = constant.APITypeCloudflare, "@cf/openai/gpt-oss-20b"
+	assert.True(t, useResponsesUpstream(info))
+	info.IsStream = true
+	assert.False(t, useResponsesUpstream(info))
+	info.ApiType, info.UpstreamModelName = constant.APITypePerplexity, "sonar-pro"
+	assert.False(t, useResponsesUpstream(info))
+	info.UpstreamModelName = "openai/gpt-5.2"
+	assert.True(t, useResponsesUpstream(info))
 }
 
 func TestRecalcQuotaFromRatiosIgnoresInvalidMultipliers(t *testing.T) {
@@ -154,7 +187,7 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 			"object":"response",
 			"status":"completed",
 			"model":"gpt-5.6-sol",
-			"output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+			"output":[{"type":"web_search_call","id":"ws_1","status":"completed"},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
 			"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
 		}`))
 	}))
@@ -183,6 +216,7 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 	request := &dto.ClaudeRequest{
 		Model:    "gpt-5.6-sol",
 		Thinking: &dto.Thinking{Type: "adaptive", Display: "summarized"},
+		Tools:    []any{map[string]any{"type": "web_search_20250305", "name": "web_search"}},
 		Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
 	}
 
@@ -192,6 +226,9 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 	require.NotNil(t, usage)
 	assert.Equal(t, 5, usage.TotalTokens)
 	assert.Equal(t, []relaytypes.RelayFormat{relaytypes.RelayFormatClaude, relaytypes.RelayFormatOpenAIResponses}, info.RequestConversionChain)
+	require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolWebSearch)
+	assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearch].CallCount)
+	assert.NotContains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolWebSearchPreview)
 
 	upstream := <-captured
 	assert.Equal(t, "/v1/responses", upstream.path)
@@ -207,6 +244,96 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	require.Len(t, response.Content, 1)
 	assert.Equal(t, "ok", response.Content[0].GetText())
+}
+
+func TestTextRequestViaResponsesClaudeCacheAcrossTurns(t *testing.T) {
+	captured := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.URL.Path != "/v1/responses" {
+			http.Error(w, r.URL.Path, http.StatusBadRequest)
+			return
+		}
+		captured <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},"output_tokens":2,"total_tokens":102}}`)
+	}))
+	defer server.Close()
+	const first = `{"role":"user","content":[{"type":"text","text":"look up","cache_control":{"type":"ephemeral"}}]}`
+	const followup = `,{"role":"assistant","content":[
+		{"type":"text","text":"before"},
+		{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"weather"}},
+		{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]},
+		{"type":"text","text":"after"},
+		{"type":"tool_use","id":"client_1","name":"lookup","input":{"z":9007199254740993,"a":0}}
+	]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_1","content":"ok"}]}`
+	for _, tc := range []struct{ name, fields, header, want string }{
+		{"explicit", `"prompt_cache_key":"exact-key","prompt_cache_retention":"24h","prompt_cache_options":{"foo":false},"metadata":{"session_id":"other"},`, "fallback", "exact-key"},
+		{"metadata key", `"metadata":{"prompt_cache_key":"metadata-key","session_id":"other"},`, "fallback", "metadata-key"},
+		{"session", `"metadata":{"session_id":"session-1"},`, "", "session-1"},
+		{"Claude Code", `"metadata":{"user_id":"{\"device_id\":\"device\",\"session_id\":\"session-2\"}"},`, "", "session-2"},
+		{"legacy Claude Code", `"metadata":{"user_id":"user_device_account_account_session_session-3"},`, "", "session-3"},
+		{"header", `"metadata":{"user_id":"someone"},`, "header-1", "header-1"},
+		{"no identity", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, tail := range []string{"", followup} {
+				body := `{"model":"gpt-5.2","max_tokens":512,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"temperature":0,"top_p":0,` + tc.fields + `"messages":[` + first + tail + `]}`
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages?beta=true", strings.NewReader(body))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Request.Header.Set("x-claude-code-session-id", tc.header)
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-5.2")
+				common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+				common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PreferResponses: true})
+				req, err := helper.GetAndValidateClaudeRequest(c)
+				require.NoError(t, err)
+				info := relaycommon.GenRelayInfoClaude(c, req)
+				info.InitChannelMeta(c)
+				require.True(t, useResponsesUpstream(info))
+				clone, err := common.DeepCopy(req)
+				require.NoError(t, err)
+				usage, apiErr := textRequestViaResponses(c, info, &openaichannel.Adaptor{}, clone)
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 80, usage.PromptTokensDetails.CachedTokens)
+				assert.Contains(t, w.Body.String(), `"cache_read_input_tokens":80`)
+				assert.Equal(t, "/v1/messages?beta=true", info.RequestURLPath)
+				var wire dto.OpenAIResponsesRequest
+				require.NoError(t, common.Unmarshal(<-captured, &wire))
+				if tc.want == "" {
+					assert.Empty(t, wire.PromptCacheKey)
+				} else {
+					assert.JSONEq(t, `"`+tc.want+`"`, string(wire.PromptCacheKey))
+				}
+				if tc.name == "explicit" {
+					assert.JSONEq(t, `"24h"`, string(wire.PromptCacheRetention))
+					assert.JSONEq(t, `{"foo":false}`, string(wire.PromptCacheOptions))
+				}
+				assert.Nil(t, wire.Temperature)
+				assert.Nil(t, wire.TopP)
+				if tail != "" {
+					var items []struct {
+						Type, ID, Status, Arguments string
+						CallID                      string `json:"call_id"`
+						Content                     json.RawMessage
+					}
+					require.NoError(t, common.Unmarshal(wire.Input, &items))
+					require.Len(t, items, 6)
+					assert.Contains(t, string(items[1].Content), `"before"`)
+					assert.Equal(t, "web_search_call", items[2].Type)
+					assert.Equal(t, "srv_1", items[2].ID)
+					assert.Equal(t, "completed", items[2].Status)
+					assert.Contains(t, string(items[3].Content), `"after"`)
+					assert.Equal(t, `{"z":9007199254740993,"a":0}`, items[4].Arguments)
+					assert.Equal(t, "function_call_output", items[5].Type)
+					assert.Equal(t, "client_1", items[5].CallID)
+				}
+			}
+		})
+	}
 }
 
 func TestTextRequestViaResponsesPreservesFlatCustomTool(t *testing.T) {

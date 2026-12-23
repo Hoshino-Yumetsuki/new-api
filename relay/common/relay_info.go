@@ -1,6 +1,7 @@
 package common
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1009,6 +1010,7 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 		PreserveEffortTail:     model_setting.ShouldPreserveEffortTail,
 	}
 	if info != nil {
+		options.Claude.SessionID = cmp.Or(info.RequestHeaders["X-Claude-Code-Session-Id"], info.RequestHeaders["Session_id"], info.RequestHeaders["Session-Id"])
 		if info.ChannelMeta != nil {
 			options.ToolLossPolicy = types.ConversionLossPolicy(info.ChannelOtherSettings.ToolLossPolicy)
 		}

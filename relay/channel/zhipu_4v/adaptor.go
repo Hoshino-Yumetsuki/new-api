@@ -60,6 +60,17 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	}
 	specialPlan, hasSpecialPlan := channelconstant.ChannelSpecialBases[baseURL]
 
+	if info.RelayMode == relayconstant.RelayModeResponses {
+		// The coding plan's Responses base is /api/v1, not its Chat base.
+		switch baseURL {
+		case "glm-coding-plan":
+			baseURL = "https://open.bigmodel.cn"
+		case "glm-coding-plan-international":
+			baseURL = "https://api.z.ai"
+		}
+		return fmt.Sprintf("%s/api/v1/responses", baseURL), nil
+	}
+
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:
 		if hasSpecialPlan && specialPlan.ClaudeBaseURL != "" {
@@ -78,8 +89,6 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 				return fmt.Sprintf("%s/images/generations", specialPlan.OpenAIBaseURL), nil
 			}
 			return fmt.Sprintf("%s/api/paas/v4/images/generations", baseURL), nil
-		case relayconstant.RelayModeResponses:
-			return fmt.Sprintf("%s/api/v1/responses", baseURL), nil
 		default:
 			if hasSpecialPlan && specialPlan.OpenAIBaseURL != "" {
 				return fmt.Sprintf("%s/chat/completions", specialPlan.OpenAIBaseURL), nil

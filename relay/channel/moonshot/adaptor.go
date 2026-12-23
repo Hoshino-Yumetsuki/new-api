@@ -48,7 +48,14 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	baseURL := info.ChannelBaseUrl
-	if specialPlan, ok := channelconstant.ChannelSpecialBases[baseURL]; ok {
+	specialPlan, hasSpecialPlan := channelconstant.ChannelSpecialBases[baseURL]
+	if info.RelayMode == constant.RelayModeResponses {
+		if hasSpecialPlan && specialPlan.OpenAIBaseURL != "" {
+			return fmt.Sprintf("%s/responses", specialPlan.OpenAIBaseURL), nil
+		}
+		return fmt.Sprintf("%s/v1/responses", baseURL), nil
+	}
+	if hasSpecialPlan {
 		if info.RelayFormat == types.RelayFormatClaude {
 			return fmt.Sprintf("%s/v1/messages", specialPlan.ClaudeBaseURL), nil
 		}
@@ -69,8 +76,6 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
 		} else if info.RelayMode == constant.RelayModeCompletions {
 			return fmt.Sprintf("%s/v1/completions", info.ChannelBaseUrl), nil
-		} else if info.RelayMode == constant.RelayModeResponses {
-			return fmt.Sprintf("%s/v1/responses", info.ChannelBaseUrl), nil
 		}
 		return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
 	}
@@ -100,9 +105,8 @@ func isTemperatureOneOnlyModel(model string) bool {
 	return strings.EqualFold(model, "kimi-k2.6")
 }
 
-// ConvertOpenAIResponsesRequest forwards Responses requests natively. Kimi's
-// /v1/responses currently serves kimi-k3 only; other models are rejected by
-// the upstream, not here.
+// ConvertOpenAIResponsesRequest forwards Responses natively; model support
+// depends on the Kimi API or Coding Plan endpoint.
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
 	return request, nil
 }

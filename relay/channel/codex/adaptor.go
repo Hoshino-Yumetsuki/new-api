@@ -54,8 +54,10 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
 	isCompact := info != nil && info.RelayMode == relayconstant.RelayModeResponsesCompact
+	converted := isConvertedTextRequest(info)
 
-	if info != nil && info.ChannelSetting.SystemPrompt != "" {
+	// Chat and Messages handlers apply the channel prompt before conversion.
+	if !converted && info != nil && info.ChannelSetting.SystemPrompt != "" {
 		systemPrompt := info.ChannelSetting.SystemPrompt
 
 		if len(request.Instructions) == 0 {
@@ -99,14 +101,30 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	if isCompact {
 		return request, nil
 	}
+	if converted {
+		// The ChatGPT backend requires streaming. Keep info.IsStream as the
+		// client's preference so converted non-stream requests can buffer SSE.
+		request.Stream = common.GetPointer(true)
+	}
 	// codex: store must be false
 	request.Store = json.RawMessage("false")
-	// rm max_output_tokens
+	// ChatGPT's backend rejects these Responses API fields.
 	request.MaxOutputTokens = nil
 	request.Temperature = nil
+	request.TopP = nil
 	request.FrequencyPenalty = nil
 	request.PresencePenalty = nil
+	request.Metadata = nil
+	request.PromptCacheRetention = nil
+	request.PromptCacheOptions = nil
+	request.SafetyIdentifier = nil
+	request.TopLogProbs = nil
 	return request, nil
+}
+
+func isConvertedTextRequest(info *relaycommon.RelayInfo) bool {
+	return info != nil && info.RelayMode == relayconstant.RelayModeResponses &&
+		(info.RelayFormat == types.RelayFormatOpenAI || info.RelayFormat == types.RelayFormatClaude)
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
@@ -190,7 +208,7 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	// Clients may omit it or include parameters like `application/json; charset=utf-8`,
 	// which can be rejected by the upstream. Force the exact media type.
 	req.Set("Content-Type", "application/json")
-	if info.IsStream {
+	if info.IsStream || isConvertedTextRequest(info) {
 		req.Set("Accept", "text/event-stream")
 	} else if req.Get("Accept") == "" {
 		req.Set("Accept", "application/json")

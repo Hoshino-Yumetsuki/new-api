@@ -44,6 +44,12 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	switch info.RelayMode {
+	case relayconstant.RelayModeResponses:
+		return fmt.Sprintf("%s/v1/responses", info.ChannelBaseUrl), nil
+	case relayconstant.RelayModeResponsesCompact:
+		return fmt.Sprintf("%s/v1/responses/compact", info.ChannelBaseUrl), nil
+	}
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:
 		return (&claude.Adaptor{}).GetRequestURL(info)
@@ -51,10 +57,6 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		switch info.RelayMode {
 		case relayconstant.RelayModeEmbeddings:
 			return fmt.Sprintf("%s/api/embed", info.ChannelBaseUrl), nil
-		case relayconstant.RelayModeResponses:
-			return fmt.Sprintf("%s/v1/responses", info.ChannelBaseUrl), nil
-		case relayconstant.RelayModeResponsesCompact:
-			return fmt.Sprintf("%s/v1/responses/compact", info.ChannelBaseUrl), nil
 		case relayconstant.RelayModeCompletions:
 			return fmt.Sprintf("%s/api/generate", info.ChannelBaseUrl), nil
 		default:
@@ -69,8 +71,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
 	req.Set("Authorization", "Bearer "+info.ApiKey)
-	switch info.RelayFormat {
-	case types.RelayFormatClaude:
+	if info.RelayFormat == types.RelayFormatClaude && info.RelayMode != relayconstant.RelayModeResponses {
 		claude.CommonClaudeHeadersOperation(c, req, info)
 		anthropicVersion := c.Request.Header.Get("anthropic-version")
 		if anthropicVersion == "" {

@@ -113,11 +113,15 @@ func TestServerSideSearchBillingKeys(t *testing.T) {
 	} {
 		info := &relaycommon.RelayInfo{
 			OriginModelName: "gpt-5.1-codex",
-			RelayFormat:     types.RelayFormatOpenAIResponses,
+			RelayFormat:     types.RelayFormatClaude,
 			RelayMode:       constant.RelayModeResponses,
-			ChannelMeta:     &relaycommon.ChannelMeta{},
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: "https://api.deepseek.com"},
 		}
-		(&Adaptor{}).Init(info)
+		adaptor := &Adaptor{}
+		adaptor.Init(info)
+		url, err := adaptor.GetRequestURL(info)
+		require.NoError(t, err)
+		assert.Equal(t, "https://api.deepseek.com/responses", url)
 		for range 3 {
 			info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
 		}

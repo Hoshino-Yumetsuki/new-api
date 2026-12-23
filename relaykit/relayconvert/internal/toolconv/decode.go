@@ -22,7 +22,7 @@ func ExtractRequest(from, to types.RelayFormat, request any) (any, Set, error) {
 	case types.RelayFormatOpenAIResponses:
 		return extractOpenAIResponsesRequest(request)
 	case types.RelayFormatClaude:
-		return extractClaudeRequest(request)
+		return extractClaudeRequest(request, to == types.RelayFormatOpenAIResponses)
 	case types.RelayFormatGemini:
 		return extractGeminiRequest(request)
 	default:
@@ -30,7 +30,7 @@ func ExtractRequest(from, to types.RelayFormat, request any) (any, Set, error) {
 	}
 }
 
-func extractOpenAIChatRequest(request any, allowFlatCustom bool) (any, Set, error) {
+func extractOpenAIChatRequest(request any, forResponses bool) (any, Set, error) {
 	source, ok := request.(*dto.GeneralOpenAIRequest)
 	if !ok {
 		value, valueOK := request.(dto.GeneralOpenAIRequest)
@@ -75,7 +75,7 @@ func extractOpenAIChatRequest(request any, allowFlatCustom bool) (any, Set, erro
 		}
 		payload := tool.Custom
 		if len(payload) == 0 {
-			if !allowFlatCustom || tool.Type != dto.CustomType {
+			if !forResponses || tool.Type != dto.CustomType {
 				return nil, Set{}, fmt.Errorf("tools[%d] has unsupported type %q without a native payload", index, tool.Type)
 			}
 			// Some Chat clients send a Responses-style tool. MarshalJSON keeps
@@ -156,7 +156,7 @@ func extractOpenAIChatRequest(request any, allowFlatCustom bool) (any, Set, erro
 		})
 	}
 
-	if choice, err := decodeOpenAIChatChoice(source.ToolChoice, allowFlatCustom); err != nil {
+	if choice, err := decodeOpenAIChatChoice(source.ToolChoice, forResponses); err != nil {
 		return nil, Set{}, err
 	} else if choice != nil {
 		set.Choice = choice
@@ -353,7 +353,7 @@ func decodeOpenAIResponsesDefinitions(raw json.RawMessage) ([]Definition, error)
 	return definitions, nil
 }
 
-func extractClaudeRequest(request any) (any, Set, error) {
+func extractClaudeRequest(request any, directResponses bool) (any, Set, error) {
 	source, ok := request.(*dto.ClaudeRequest)
 	if !ok {
 		value, valueOK := request.(dto.ClaudeRequest)
@@ -402,6 +402,11 @@ func extractClaudeRequest(request any) (any, Set, error) {
 	clone := *source
 	clone.Tools = nil
 	clone.ToolChoice = nil
+	// The direct converter renders hosted calls at their original block
+	// positions. Only routes through a lossy pivot need to strip them first.
+	if directResponses {
+		return &clone, set, nil
+	}
 	clone.Messages, set.History, err = extractClaudeHostedHistory(source.Messages)
 	if err != nil {
 		return nil, Set{}, err
@@ -425,7 +430,9 @@ func extractGeminiRequest(request any) (any, Set, error) {
 	}
 	if len(source.Tools) > 0 {
 		var tools []json.RawMessage
-		if err := kitutil.Unmarshal(source.Tools, &tools); err != nil {
+		if kitutil.GetJsonType(source.Tools) == "object" {
+			tools = []json.RawMessage{source.Tools}
+		} else if err := kitutil.Unmarshal(source.Tools, &tools); err != nil {
 			return nil, Set{}, fmt.Errorf("invalid Gemini tools: %w", err)
 		}
 		for index, rawTool := range tools {
@@ -755,7 +762,7 @@ func decodeOpenAIChatLocation(raw json.RawMessage) (*ApproximateLocation, error)
 	return locationFromMap(location), nil
 }
 
-func decodeOpenAIChatChoice(value any, allowFlatCustom bool) (*Choice, error) {
+func decodeOpenAIChatChoice(value any, forResponses bool) (*Choice, error) {
 	if value == nil {
 		return nil, nil
 	}
@@ -771,9 +778,12 @@ func decodeOpenAIChatChoice(value any, allowFlatCustom bool) (*Choice, error) {
 		return nil, fmt.Errorf("invalid Chat tool_choice: %w", err)
 	}
 	choiceType := strings.TrimSpace(kitutil.Interface2String(choice["type"]))
+	if choiceType == "allowed_tools" && forResponses {
+		return decodeOpenAIChatAllowedToolsChoice(choice["allowed_tools"])
+	}
 	if choiceType == dto.CustomType {
 		payload, nested := choice["custom"]
-		if !nested && allowFlatCustom {
+		if !nested && forResponses {
 			payload = choice
 		}
 		custom, _ := payload.(map[string]any)
@@ -793,6 +803,36 @@ func decodeOpenAIChatChoice(value any, allowFlatCustom bool) (*Choice, error) {
 		return nil, fmt.Errorf("Chat function tool_choice requires function.name")
 	}
 	return &Choice{Mode: ChoiceNamed, Kind: KindFunction, Name: name}, nil
+}
+
+func decodeOpenAIChatAllowedToolsChoice(value any) (*Choice, error) {
+	allowed, _ := value.(map[string]any)
+	mode, _ := allowed["mode"].(string)
+	if mode != "auto" && mode != "required" {
+		return nil, fmt.Errorf("Chat tool_choice.allowed_tools.mode must be auto or required")
+	}
+	entries, _ := allowed["tools"].([]any)
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("Chat tool_choice.allowed_tools.tools must be a nonempty array")
+	}
+	tools := make([]map[string]string, 0, len(entries))
+	for index, entry := range entries {
+		tool, _ := entry.(map[string]any)
+		toolType, _ := tool["type"].(string)
+		if toolType != "function" && toolType != dto.CustomType {
+			return nil, fmt.Errorf("Chat tool_choice.allowed_tools.tools[%d] has unsupported type %q", index, toolType)
+		}
+		selection, err := decodeOpenAIChatChoice(tool, true)
+		if err != nil {
+			return nil, fmt.Errorf("Chat tool_choice.allowed_tools.tools[%d]: %w", index, err)
+		}
+		tools = append(tools, map[string]string{"type": toolType, "name": selection.Name})
+	}
+	raw, err := rawJSON(map[string]any{"type": "allowed_tools", "mode": mode, "tools": tools})
+	if err != nil {
+		return nil, err
+	}
+	return &Choice{Mode: ChoiceOpaque, NativeType: "allowed_tools", Raw: raw}, nil
 }
 
 func decodeOpenAIResponsesChoice(raw json.RawMessage) (*Choice, error) {
@@ -1113,42 +1153,50 @@ func extractClaudeHostedHistory(messages []dto.ClaudeMessage) ([]dto.ClaudeMessa
 			clonedMessages = append(clonedMessages, message)
 			continue
 		}
-		rawContent, err := rawJSON(message.Content)
-		if err != nil {
-			return nil, nil, fmt.Errorf("messages[%d].content: %w", messageIndex, err)
+		rawContent, ok := message.Content.(json.RawMessage)
+		if !ok {
+			var err error
+			rawContent, err = kitutil.Marshal(message.Content)
+			if err != nil {
+				return nil, nil, fmt.Errorf("messages[%d].content: %w", messageIndex, err)
+			}
 		}
 		var blocks []json.RawMessage
 		if err := kitutil.Unmarshal(rawContent, &blocks); err != nil {
 			return nil, nil, fmt.Errorf("messages[%d].content: %w", messageIndex, err)
 		}
-		filtered := make([]any, 0, len(blocks))
+		filtered := blocks[:0]
 		historyStart := len(history)
 		for blockIndex, rawBlock := range blocks {
-			var block map[string]any
+			var block struct {
+				Type       string          `json:"type"`
+				ID         string          `json:"id"`
+				ToolUseID  string          `json:"tool_use_id"`
+				Name       string          `json:"name"`
+				ServerName string          `json:"server_name"`
+				Input      json.RawMessage `json:"input"`
+				Content    json.RawMessage `json:"content"`
+				Caller     json.RawMessage `json:"caller"`
+				IsError    *bool           `json:"is_error"`
+				ErrorCode  string          `json:"error_code"`
+			}
 			if err := kitutil.Unmarshal(rawBlock, &block); err != nil {
 				return nil, nil, fmt.Errorf("messages[%d].content[%d]: %w", messageIndex, blockIndex, err)
 			}
-			blockType := strings.TrimSpace(kitutil.Interface2String(block["type"]))
-			if blockType != "server_tool_use" && blockType != "mcp_tool_use" && !isClaudeHostedToolBlock(blockType) {
-				filtered = append(filtered, block)
+			blockType := strings.TrimSpace(block.Type)
+			if !isClaudeHostedToolBlock(blockType) {
+				filtered = append(filtered, rawBlock)
 				continue
 			}
-			name := strings.TrimSpace(kitutil.Interface2String(block["name"]))
+			name := strings.TrimSpace(block.Name)
 			kind := hostedKindFromClaudeCall(blockType, name)
 			if strings.HasSuffix(blockType, "_tool_result") {
 				kind = hostedKindFromClaudeResult(blockType)
 			}
-			results := rawMapValue(block, "content")
 			status := "in_progress"
 			if strings.HasSuffix(blockType, "_tool_result") {
 				status = "completed"
-				isError, _ := block["is_error"].(bool)
-				failed, _ := claudeHostedResultFailure(
-					blockType,
-					results,
-					&isError,
-					strings.TrimSpace(kitutil.Interface2String(block["error_code"])),
-				)
+				failed, _ := claudeHostedResultFailure(blockType, block.Content, block.IsError, block.ErrorCode)
 				if failed {
 					status = "failed"
 				}
@@ -1160,22 +1208,24 @@ func extractClaudeHostedHistory(messages []dto.ClaudeMessage) ([]dto.ClaudeMessa
 				MessageIndex: messageIndex,
 				BlockIndex:   blockIndex,
 				Sequence:     len(history),
-				ID:           strings.TrimSpace(kitutil.Interface2String(block["id"])),
-				CallID:       strings.TrimSpace(kitutil.Interface2String(block["tool_use_id"])),
+				ID:           strings.TrimSpace(block.ID),
+				CallID:       strings.TrimSpace(block.ToolUseID),
 				Name:         name,
-				ServerName:   strings.TrimSpace(kitutil.Interface2String(block["server_name"])),
+				ServerName:   strings.TrimSpace(block.ServerName),
 				Status:       status,
-				Action:       rawMapValue(block, "input"),
-				Results:      results,
-				Caller:       rawMapValue(block, "caller"),
-				Raw:          cloneRaw(rawBlock),
+				Action:       block.Input,
+				Results:      block.Content,
+				Caller:       block.Caller,
+				Raw:          rawBlock,
 			})
 		}
 		if len(filtered) > 0 {
 			for index := historyStart; index < len(history); index++ {
 				history[index].MessageHasRegular = true
 			}
-			message.Content = filtered
+			if len(history) > historyStart {
+				message.Content = filtered
+			}
 			clonedMessages = append(clonedMessages, message)
 		}
 	}

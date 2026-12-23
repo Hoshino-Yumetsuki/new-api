@@ -15,7 +15,8 @@ const (
 	responsesEventDone                      = "response.done"
 	responsesEventIncomplete                = "response.incomplete"
 	responsesEventFailed                    = "response.failed"
-	responsesEventError                     = "response.error"
+	responsesEventError                     = "error"
+	responsesEventLegacyError               = "response.error"
 	responsesEventOutputTextDelta           = "response.output_text.delta"
 	responsesEventOutputTextDone            = "response.output_text.done"
 	responsesEventRefusalDelta              = "response.refusal.delta"
@@ -152,11 +153,12 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 
 func responsesAnnotationsToChat(resp *dto.OpenAIResponsesResponse) ([]byte, error) {
 	annotations := make([]any, 0)
-	for _, output := range resp.Output {
-		if output.Type != responsesOutputTypeMessage {
+	for i := range resp.Output {
+		output := &resp.Output[i]
+		if !isResponsesAssistantMessage(output) {
 			continue
 		}
-		for _, content := range output.Content {
+		for _, content := range responsesOutputTextParts(output) {
 			for _, annotation := range content.Annotations {
 				converted, err := responseAnnotationToChat(annotation)
 				if err != nil {
@@ -236,14 +238,21 @@ func usageFromResponsesUsage(src *dto.Usage, createBillingSnapshot bool) *dto.Us
 	if src.InputTokensDetails != nil {
 		usage.PromptTokensDetails = src.InputTokensDetails.Clone()
 	}
-	if src.CompletionTokenDetails.ReasoningTokens != 0 ||
-		src.CompletionTokenDetails.TextTokens != 0 ||
-		src.CompletionTokenDetails.AudioTokens != 0 ||
-		src.CompletionTokenDetails.ImageTokens != 0 {
-		usage.CompletionTokenDetails.ReasoningTokens = src.CompletionTokenDetails.ReasoningTokens
-		usage.CompletionTokenDetails.TextTokens = src.CompletionTokenDetails.TextTokens
-		usage.CompletionTokenDetails.AudioTokens = src.CompletionTokenDetails.AudioTokens
-		usage.CompletionTokenDetails.ImageTokens = src.CompletionTokenDetails.ImageTokens
+	usage.CompletionTokenDetails = src.CompletionTokenDetails
+	// Responses reports the reasoning breakdown under output_tokens_details.
+	if details := src.OutputTokensDetails; details != nil {
+		if details.ReasoningTokens != 0 {
+			usage.CompletionTokenDetails.ReasoningTokens = details.ReasoningTokens
+		}
+		if details.TextTokens != 0 {
+			usage.CompletionTokenDetails.TextTokens = details.TextTokens
+		}
+		if details.AudioTokens != 0 {
+			usage.CompletionTokenDetails.AudioTokens = details.AudioTokens
+		}
+		if details.ImageTokens != 0 {
+			usage.CompletionTokenDetails.ImageTokens = details.ImageTokens
+		}
 	}
 	usage.ClaudeCacheCreation5mTokens = src.ClaudeCacheCreation5mTokens
 	usage.ClaudeCacheCreation1hTokens = src.ClaudeCacheCreation1hTokens
@@ -257,19 +266,15 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 
 	var sb strings.Builder
 
-	// Prefer assistant message outputs.
-	for _, out := range resp.Output {
-		if out.Type != "message" {
-			continue
-		}
-		if out.Role != "" && out.Role != "assistant" {
+	// Prefer assistant message outputs, including visible refusal text.
+	for i := range resp.Output {
+		out := &resp.Output[i]
+		if !isResponsesAssistantMessage(out) {
 			continue
 		}
 		var outputText strings.Builder
-		for _, c := range out.Content {
-			if c.Type == "output_text" && c.Text != "" {
-				outputText.WriteString(c.Text)
-			}
+		for _, part := range responsesOutputTextParts(out) {
+			outputText.WriteString(part.Text)
 		}
 		appendSeparatedText(&sb, outputText.String())
 	}
@@ -277,6 +282,9 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 		return sb.String()
 	}
 	for _, out := range resp.Output {
+		if out.Type == responsesOutputTypeReasoning || (out.Type == responsesOutputTypeMessage && !isResponsesAssistantMessage(&out)) {
+			continue
+		}
 		var outputText strings.Builder
 		for _, c := range out.Content {
 			if c.Text != "" {
@@ -383,6 +391,29 @@ func responsesEventTextPart(event *dto.ResponsesStreamResponse) (kind string, in
 	return kind, index, text, true
 }
 
+// Reasoning text and summary events index separate arrays. Once a stream has
+// exposed one representation, use snapshots of that same representation.
+func responsesReasoningEventSource(eventType string) string {
+	switch eventType {
+	case responsesEventReasoningTextDelta, responsesEventReasoningTextDone:
+		return "content"
+	case responsesEventReasoningSummaryDelta, responsesEventReasoningSummaryDone, responsesEventReasoningSummaryPartDone:
+		return "summary"
+	default:
+		return ""
+	}
+}
+
+func acceptsResponsesReasoning(current *string, source, text string) bool {
+	if source == "" || text == "" {
+		return true
+	}
+	if *current == "" {
+		*current = source
+	}
+	return *current == source
+}
+
 func isResponsesTextOutput(output *dto.ResponsesOutput) bool {
 	return output.Type == responsesOutputTypeReasoning || isResponsesAssistantMessage(output)
 }
@@ -392,11 +423,12 @@ func isResponsesAssistantMessage(output *dto.ResponsesOutput) bool {
 }
 
 type responsesStreamItem struct {
-	Type          string
-	ID            string
-	indexed       bool
-	Parts         responsesTextParts
-	lastReasoning *responsesTextPart
+	Type            string
+	ID              string
+	indexed         bool
+	Parts           responsesTextParts
+	reasoningSource string
+	lastReasoning   *responsesTextPart
 }
 
 func (item *responsesStreamItem) reasoningDelta(part *responsesTextPart, delta string) string {
@@ -456,30 +488,61 @@ func (s *responsesStreamItems) ensureItem(event *dto.ResponsesStreamResponse, ki
 }
 
 func responsesOutputTextParts(output *dto.ResponsesOutput) func(func(int, dto.ResponsesOutputContent) bool) {
+	if output.Type == responsesOutputTypeReasoning {
+		return responsesReasoningOutputParts(output, responsesReasoningOutputSource(output))
+	}
 	return func(yield func(int, dto.ResponsesOutputContent) bool) {
-		if output.Type == responsesOutputTypeReasoning {
-			for _, part := range output.Content {
-				if part.Text != "" {
-					for i, content := range output.Content {
-						if !yield(i, content) {
-							return
-						}
-					}
-					return
-				}
-			}
-			for i, part := range output.Summary {
-				if !yield(i, dto.ResponsesOutputContent{Type: part.Type, Text: part.Text}) {
-					return
-				}
-			}
-			return
-		}
 		for i, part := range output.Content {
 			if part.Type == "refusal" {
-				part.Type, part.Text = "output_text", part.Refusal
+				part.Text = part.Refusal
 			}
-			if part.Type == "output_text" && !yield(i, part) {
+			if (part.Type == "output_text" || part.Type == "refusal") && !yield(i, part) {
+				return
+			}
+		}
+	}
+}
+
+func responsesReasoningOutputSource(output *dto.ResponsesOutput) string {
+	for _, part := range output.Content {
+		if part.Text != "" {
+			return "content"
+		}
+	}
+	return "summary"
+}
+
+func responsesReasoningOutputParts(output *dto.ResponsesOutput, source string) func(func(int, dto.ResponsesOutputContent) bool) {
+	if source == "content" {
+		return func(yield func(int, dto.ResponsesOutputContent) bool) {
+			for i, part := range output.Content {
+				if !yield(i, part) {
+					return
+				}
+			}
+		}
+	}
+	return func(yield func(int, dto.ResponsesOutputContent) bool) {
+		for i, part := range output.Summary {
+			if !yield(i, dto.ResponsesOutputContent{Type: part.Type, Text: part.Text}) {
+				return
+			}
+		}
+	}
+}
+
+func responsesStreamOutputParts(output *dto.ResponsesOutput, reasoningSource *string) func(func(int, dto.ResponsesOutputContent) bool) {
+	if output.Type != responsesOutputTypeReasoning {
+		return responsesOutputTextParts(output)
+	}
+	source := *reasoningSource
+	if source == "" {
+		source = responsesReasoningOutputSource(output)
+	}
+	parts := responsesReasoningOutputParts(output, source)
+	return func(yield func(int, dto.ResponsesOutputContent) bool) {
+		for i, part := range parts {
+			if acceptsResponsesReasoning(reasoningSource, source, part.Text) && !yield(i, part) {
 				return
 			}
 		}
@@ -533,14 +596,29 @@ func responseStatusString(resp *dto.OpenAIResponsesResponse) string {
 	return strings.TrimSpace(status)
 }
 
-func ensureIncompleteResponse(resp *dto.OpenAIResponsesResponse) *dto.OpenAIResponsesResponse {
-	if resp == nil {
-		resp = &dto.OpenAIResponsesResponse{}
+func responsesTerminalResponse(event *dto.ResponsesStreamResponse) *dto.OpenAIResponsesResponse {
+	if event.Type != responsesEventIncomplete || responseStatusString(event.Response) == "incomplete" {
+		return event.Response
 	}
-	if len(resp.Status) == 0 {
-		resp.Status = []byte(`"incomplete"`)
+	var response dto.OpenAIResponsesResponse
+	if event.Response != nil {
+		response = *event.Response
 	}
-	return resp
+	response.Status = []byte(`"incomplete"`)
+	return &response
+}
+
+func responsesStreamError(event *dto.ResponsesStreamResponse) error {
+	message := strings.TrimSpace(event.Message)
+	if message == "" && event.Response != nil {
+		if upstream := event.Response.GetOpenAIError(); upstream != nil {
+			message = strings.TrimSpace(upstream.Message)
+		}
+	}
+	if message == "" {
+		message = event.Type
+	}
+	return fmt.Errorf("responses stream error: %s", message)
 }
 
 func isResponsesToolOutputType(outputType string) bool {

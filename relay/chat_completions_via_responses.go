@@ -2,7 +2,6 @@ package relay
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -10,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/xai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -73,6 +73,29 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 	}
 }
 
+func useResponsesUpstream(info *relaycommon.RelayInfo) bool {
+	if !service.ShouldChatCompletionsUseResponses(info.ChannelId, info.ChannelType, info.OriginModelName, info.ChannelSetting) {
+		return false
+	}
+	// Only upgrade when the adaptor actually sends Responses on the wire.
+	// Custom routes and provider plugins select their own converter and response hooks.
+	switch info.ApiType {
+	case constant.APITypeOpenAI, constant.APITypeOpenRouter, constant.APITypeXinference,
+		constant.APITypeCodex, constant.APITypeNewAPI, constant.APITypeSub2API,
+		constant.APITypeAli, constant.APITypeVolcEngine, constant.APITypeDeepSeek,
+		constant.APITypeMoonshot, constant.APITypeOllama, constant.APITypeZhipuV4:
+		return true
+	case constant.APITypeXai:
+		return !xai.RequiresChatCompletions(info)
+	case constant.APITypeCloudflare:
+		return !info.IsStream && (info.UpstreamModelName == "@cf/openai/gpt-oss-20b" || info.UpstreamModelName == "@cf/openai/gpt-oss-120b")
+	case constant.APITypePerplexity:
+		return !strings.Contains(info.UpstreamModelName, "sonar")
+	default:
+		return false
+	}
+}
+
 func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request any) (*dto.Usage, *types.NewAPIError) {
 	// A chat request takes the outbound plugins and the param override in
 	// chat form, before the conversion.
@@ -107,6 +130,13 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 		request = &overriddenChatReq
 	}
 
+	savedRelayMode, savedPath := info.RelayMode, info.RequestURLPath
+	defer func() {
+		info.RelayMode, info.RequestURLPath = savedRelayMode, savedPath
+	}()
+	info.RelayMode, info.RequestURLPath = relayconstant.RelayModeResponses, "/v1/responses"
+	adaptor.Init(info)
+
 	result, err := service.ConvertRequest(c, info, types.RelayFormatOpenAIResponses, request)
 	if err != nil {
 		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -115,61 +145,12 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	if !ok {
 		return nil, types.NewError(fmt.Errorf("expected OpenAI responses request, got %T", result.Value), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied)
-}
-
-func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool) (*dto.Usage, *types.NewAPIError) {
-	savedRelayMode := info.RelayMode
-	savedRequestURLPath := info.RequestURLPath
-	defer func() {
-		info.RelayMode = savedRelayMode
-		info.RequestURLPath = savedRequestURLPath
-	}()
-
-	info.RelayMode = relayconstant.RelayModeResponses
-	info.RequestURLPath = "/v1/responses"
-
-	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *responsesReq)
-	if err != nil {
-		return nil, newConvertRequestFailedError(c, info, err)
-	}
-	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
-
-	jsonData, err := common.Marshal(convertedRequest)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-	}
-
-	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-	}
-	if !outboundApplied {
-		var apiErr *types.NewAPIError
-		if jsonData, apiErr = requestplugin.Outbound(c, info, jsonData); apiErr != nil {
-			return nil, apiErr
-		}
-		if len(info.ParamOverride) > 0 {
-			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
-			if err != nil {
-				return nil, newAPIErrorFromParamOverride(err)
-			}
-		}
-	}
-	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+	body, closer, apiErr := prepareResponsesBody(c, info, adaptor, responsesReq, outboundApplied)
+	if apiErr != nil {
 		return nil, apiErr
 	}
-
-	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
-	}
 	defer closer.Close()
-	jsonData = nil
-	var requestBody io.Reader = body
-
-	var httpResp *http.Response
-	resp, err := adaptor.DoRequest(c, info, requestBody)
+	resp, err := adaptor.DoRequest(c, info, body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 	}
@@ -179,42 +160,20 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
 
-	httpResp = resp.(*http.Response)
-	clientStream := info.IsStream
-	upstreamStream := isResponsesEventStreamContentType(httpResp.Header.Get("Content-Type"))
-	info.IsStream = clientStream || upstreamStream
+	httpResp := resp.(*http.Response)
 	if httpResp.StatusCode != http.StatusOK {
-		newApiErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
-		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-		return nil, newApiErr
+		apiErr = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+		service.ResetStatusCode(apiErr, statusCodeMappingStr)
+		return nil, apiErr
 	}
 
-	if upstreamStream && clientStream {
-		usage, newApiErr := openaichannel.OaiResponsesToChatStreamHandler(c, info, httpResp)
-		if newApiErr != nil {
-			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-			return nil, newApiErr
-		}
-		return usage, nil
+	usage, apiErr := openaichannel.OaiResponsesToChatHandler(c, info, httpResp)
+	if apiErr == nil {
+		apiErr = WaiveEmptyStreamFailure(c, info)
 	}
-	if upstreamStream {
-		info.IsStream = false
-		usage, newApiErr := openaichannel.OaiResponsesToChatBufferedStreamHandler(c, info, httpResp)
-		if newApiErr != nil {
-			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-			return nil, newApiErr
-		}
-		return usage, nil
-	}
-
-	usage, newApiErr := openaichannel.OaiResponsesToChatHandler(c, info, httpResp)
-	if newApiErr != nil {
-		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-		return nil, newApiErr
+	if apiErr != nil {
+		service.ResetStatusCode(apiErr, statusCodeMappingStr)
+		return nil, apiErr
 	}
 	return usage, nil
-}
-
-func isResponsesEventStreamContentType(contentType string) bool {
-	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
 }

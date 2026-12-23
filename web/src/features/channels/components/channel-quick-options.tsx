@@ -29,7 +29,11 @@ import { SettingsSwitchField } from '@/features/system-settings/components/setti
 import { ChannelHealthSource } from '@/features/system-settings/request-policies/related-policy-link'
 import { cn } from '@/lib/utils'
 
-import { CHANNEL_TYPE_TASK_PLUGIN, MODEL_FETCHABLE_TYPES } from '../constants'
+import {
+  CHANNEL_TYPE_OPENAI,
+  CHANNEL_TYPE_TASK_PLUGIN,
+  MODEL_FETCHABLE_TYPES,
+} from '../constants'
 import type { ChannelFormValues } from '../lib/channel-form'
 import {
   getHeaderPassthroughState,
@@ -85,6 +89,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
     autoBan,
     modelCheck,
     websocket,
+    preferResponses,
     noChargeEmptyFailure,
   ] = useWatch({
     control: form.control,
@@ -94,6 +99,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       'auto_ban',
       'upstream_model_update_check_enabled',
       'responses_websocket_enabled',
+      'prefer_responses',
       'no_charge_empty_failure',
     ],
   })
@@ -104,6 +110,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       | 'pass_through_body_enabled'
       | 'upstream_model_update_check_enabled'
       | 'responses_websocket_enabled'
+      | 'prefer_responses'
       | 'no_charge_empty_failure',
     value: boolean
   ) => form.setValue(name, value, { shouldDirty: true, shouldValidate: true })
@@ -241,6 +248,19 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       checked: websocket === true,
       onCheckedChange: (value) =>
         setOption('responses_websocket_enabled', value),
+      disabled: sensitiveDisabled,
+    })
+  }
+
+  if (props.channelType === CHANNEL_TYPE_OPENAI) {
+    options.push({
+      key: 'prefer-responses',
+      label: t('Prefer Responses'),
+      description: t(
+        'Send Messages and Chat Completions to the upstream Responses API, overriding the global JSON policy. When off, the global policy applies. Request body pass-through is unaffected.'
+      ),
+      checked: preferResponses === true,
+      onCheckedChange: (value) => setOption('prefer_responses', value),
       disabled: sensitiveDisabled,
     })
   }
