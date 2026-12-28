@@ -233,15 +233,24 @@ func applyModelControls(req dto.Request, parsed parsedModelModifiers) error {
 		}
 		if parsed.hasThinking {
 			request.ReasoningConversion = reasoning.StateFromIntent(parsed.intent)
-			if parsed.intent.Effort != "" {
+			effort := parsed.intent.Effort
+			if effort == "" && request.Reasoning.ResponsesEffort() == string(reasoning.EffortPersistent) {
+				// A bare enable keeps the mode; a numeric budget replaces it even
+				// on channels that forward the DTO without rendering conversion state.
+				if parsed.intent.BudgetTokens == nil {
+					return nil
+				}
+				effort = reasoning.EffectiveEffort(parsed.intent)
+			}
+			if effort != "" {
 				if request.Reasoning == nil {
 					request.Reasoning = &dto.Reasoning{}
 				}
-				if parsed.intent.Effort == reasoning.EffortPersistent && request.Reasoning.HasPersistentConfig() {
+				if effort == reasoning.EffortPersistent && request.Reasoning.HasPersistentConfig() {
 					request.Reasoning.Effort = ""
 				} else {
 					delete(request.Reasoning.Experimental, "persistent")
-					request.Reasoning.Effort = string(parsed.intent.Effort)
+					request.Reasoning.Effort = string(effort)
 				}
 			} else if request.Reasoning != nil && parsed.intent.BudgetTokens == nil {
 				request.Reasoning.Effort = ""

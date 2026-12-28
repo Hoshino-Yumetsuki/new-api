@@ -67,7 +67,10 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 	}
 	reasoningIntent = reasoning.ResolveGeminiDefault(baseSourceModel, reasoningIntent)
 	effectiveEffort := reasoning.EffectiveEffort(reasoningIntent)
-	if err := reasoning.ApplyToOpenAIChat(openaiRequest, reasoningIntent); err != nil {
+	if forResponses && effectiveEffort == reasoning.EffortPersistent {
+		// Chat is only an in-memory pivot; this mode has no Chat wire value.
+		openaiRequest.ReasoningConversion = reasoning.StateFromIntent(reasoningIntent)
+	} else if err := reasoning.ApplyToOpenAIChat(openaiRequest, reasoningIntent); err != nil {
 		return nil, reasoning.AsClientError(err)
 	}
 	if effectiveEffort != "" && info != nil {

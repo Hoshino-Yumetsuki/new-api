@@ -286,7 +286,7 @@
       "post": {
         "summary": "创建响应 (OpenAI Responses API)",
         "deprecated": false,
-        "description": "OpenAI Responses API，用于创建模型响应。\n支持多轮对话、工具调用、推理等功能。\n\n在支持 Persistent 的模型上，设置 `reasoning.effort` 为 `persistent`，网关按 Codex 协议发送 `disabled`。也可以直接传入 Codex 的 `disabled`。关闭推理使用 `none`。请求体透传模式不改写参数。\n\n使用 OpenAI 官方格式时，设置 `reasoning.experimental.persistent.deadline` 为 `24h`，在 `tools` 中包含 `{\"type\":\"clock\"}`，并省略 `reasoning.effort`。",
+        "description": "OpenAI Responses API，用于创建模型响应。\n支持多轮对话、工具调用、推理等功能。\n\n在支持 Persistent 的模型上，可将 `reasoning.effort` 设为 `persistent`。发往 Codex 时使用 `disabled`；发往其他 Responses 上游时使用 OpenAI 公开格式：设置 `reasoning.experimental.persistent.deadline` 为 `24h`，在 `tools` 中补齐 `{\"type\":\"clock\"}`，并省略 `reasoning.effort`。也可直接使用公开格式，不能同时指定 `reasoning.effort`。\n\nCodex 客户端发送的 `disabled` 在 Codex 渠道原样转发，发往 OpenAI 官方 Responses 端点时转换为公开格式，不对第三方端点作此推断。关闭推理使用 `none`。请求体透传模式不改写参数。",
         "operationId": "createResponse",
         "tags": [
           "OpenAI格式(Responses)"

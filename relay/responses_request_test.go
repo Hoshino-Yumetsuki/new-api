@@ -31,18 +31,28 @@ import (
 )
 
 func TestPrepareResponsesRequestPersistent(t *testing.T) {
+	disableGlobalPassThrough(t)
 	const official = `{"experimental":{"persistent":{"deadline":"24h"},"other":false},"summary":"auto","context":"auto"}`
 	const tools = `[{"type":"clock"},{"type":"function","name":"lookup","parameters":{"type":"object"}}]`
+	const public = `{"experimental":{"persistent":{"deadline":"24h"}}}`
+	const codex = `{"effort":"disabled"}`
 	for _, tc := range []struct {
-		name, reasoning, want, effort string
-		modifier                      string
-		passthrough, conflict         bool
+		name, reasoning, want, wantCodex, effort string
+		modifier, mapped, override               string
+		passthrough, conflict                    bool
 	}{
-		{name: "picker alias", reasoning: `{"effort":"persistent","summary":"auto"}`, want: `{"effort":"disabled","summary":"auto"}`, effort: "persistent"},
-		{name: "Codex wire value", reasoning: `{"effort":"disabled"}`, want: `{"effort":"disabled"}`, effort: "persistent"},
+		{name: "picker alias", reasoning: `{"effort":"persistent","summary":"auto"}`, want: `{"experimental":{"persistent":{"deadline":"24h"}},"summary":"auto"}`, wantCodex: `{"effort":"disabled","summary":"auto"}`, effort: "persistent"},
+		{name: "Codex wire value", reasoning: codex, want: public, wantCodex: codex, effort: "persistent"},
 		{name: "official persistent", reasoning: official, want: official, effort: "persistent"},
 		{name: "ordinary disabled thinking", reasoning: `{"effort":"none"}`, want: `{"effort":"none"}`, effort: "none"},
-		{name: "modifier selects persistent", modifier: "@effort:persistent", reasoning: `{"effort":"low"}`, want: `{"effort":"disabled"}`, effort: "persistent"},
+		{name: "modifier selects persistent", modifier: "@effort:persistent", reasoning: `{"effort":"low"}`, want: public, wantCodex: codex, effort: "persistent"},
+		{name: "mapped modifier beats legacy suffix", modifier: "-high", mapped: "gpt-6.3-astra@effort:persistent", reasoning: `{"effort":"low"}`, want: public, wantCodex: codex, effort: "persistent"},
+		{name: "override selects persistent", override: "persistent", reasoning: `{"effort":"low"}`, want: public, wantCodex: codex, effort: "persistent"},
+		{name: "override replaces persistent", override: "high", reasoning: codex, want: `{"effort":"high"}`, effort: "high"},
+		{name: "override conflicts with official config", override: "high", reasoning: official, conflict: true},
+		{name: "bare enable keeps mode", modifier: "@thinking:on", reasoning: codex, want: public, wantCodex: codex, effort: "persistent"},
+		{name: "budget overrides wire alias", modifier: "@thinking:1024", reasoning: codex, want: `{"effort":"low"}`, effort: "low"},
+		{name: "budget overrides official config", modifier: "@thinking:1024", reasoning: official, want: `{"effort":"low","experimental":{"other":false},"summary":"auto","context":"auto"}`, effort: "low"},
 		{name: "modifier overrides wire alias", modifier: "@effort:high", reasoning: `{"effort":"disabled"}`, want: `{"effort":"high"}`, effort: "high"},
 		{name: "modifier keeps official config", modifier: "@effort:persistent", reasoning: official, want: official, effort: "persistent"},
 		{name: "modifier overrides official config", modifier: "@effort:high", reasoning: official, want: `{"effort":"high","experimental":{"other":false},"summary":"auto","context":"auto"}`, effort: "high"},
@@ -59,7 +69,16 @@ func TestPrepareResponsesRequestPersistent(t *testing.T) {
 				t.Cleanup(func() { common.CleanupBodyStorage(c) })
 				common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
 				common.SetContextKey(c, constant.ContextKeyChannelType, channelType)
+				common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, constant.GetChannelBaseURL(channelType))
 				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+				if tc.mapped != "" {
+					c.Set("model_mapping", `{"`+model+`":"`+tc.mapped+`"}`)
+				}
+				if tc.override != "" {
+					common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"operations": []any{
+						map[string]any{"path": "reasoning.effort", "mode": "set", "value": tc.override},
+					}})
+				}
 				req, err := helper.GetAndValidateResponsesRequest(c)
 				require.NoError(t, err)
 				info := relaycommon.GenRelayInfoResponses(c, req)
@@ -67,6 +86,8 @@ func TestPrepareResponsesRequestPersistent(t *testing.T) {
 				if tc.conflict {
 					require.NotNil(t, apiErr)
 					assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+					assert.True(t, types.IsSkipRetryError(apiErr))
+					assert.ErrorContains(t, apiErr, "reasoning.experimental.persistent")
 					return
 				}
 				require.Nil(t, apiErr)
@@ -77,7 +98,11 @@ func TestPrepareResponsesRequestPersistent(t *testing.T) {
 					assert.Equal(t, raw, string(wire))
 					return
 				}
-				assert.JSONEq(t, tc.want, gjson.GetBytes(wire, "reasoning").Raw)
+				want := tc.want
+				if channelType == constant.ChannelTypeCodex && tc.wantCodex != "" {
+					want = tc.wantCodex
+				}
+				assert.JSONEq(t, want, gjson.GetBytes(wire, "reasoning").Raw)
 				assert.JSONEq(t, tools, gjson.GetBytes(wire, "tools").Raw)
 				assert.Equal(t, tc.effort, info.ReasoningEffort)
 				original, err := common.Marshal(req.Reasoning)
@@ -88,19 +113,125 @@ func TestPrepareResponsesRequestPersistent(t *testing.T) {
 	}
 }
 
-func TestPersistentResponsesWebSocket(t *testing.T) {
-	create, _, err := normalizeResponsesWSTestMessage([]byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"persistent"}}`))
+func TestPersistentChatFinalProtocol(t *testing.T) {
+	disableGlobalPassThrough(t)
+	settings := model_setting.GetGlobalSettings()
+	saved := settings.ChatCompletionsToResponsesPolicy
+	t.Cleanup(func() { settings.ChatCompletionsToResponsesPolicy = saved })
+	settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{}
+	channelSettings := dto.ChannelSettings{Proxy: "http://persistent-probe.invalid:8080"}
+	client, err := service.GetHttpClientWithProxySettings(channelSettings.Proxy, channelSettings)
 	require.NoError(t, err)
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
-	common.SetContextKey(c, constant.ContextKeyOriginalModel, create.Request.Model)
-	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeCodex)
-	info := relaycommon.GenRelayInfoResponses(c, &create.Request)
-	wire, apiErr := buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, "")
-	require.Nil(t, apiErr)
-	assert.Equal(t, "response.create", gjson.GetBytes(wire, "type").Str)
-	assert.Equal(t, "disabled", gjson.GetBytes(wire, "reasoning.effort").Str)
-	assert.Equal(t, "persistent", info.ReasoningEffort)
+	t.Cleanup(func() { service.InvalidateProxyClient(channelSettings.Proxy) })
+	for _, channel := range []int{constant.ChannelTypeOpenAI, constant.ChannelTypeNewAPI} {
+		t.Run(constant.ChannelTypeNames[channel], func(t *testing.T) {
+			probe := &cacheProbeTransport{}
+			client.Transport = probe
+			channelSettings.PreferResponses = channel == constant.ChannelTypeOpenAI
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			req := &dto.GeneralOpenAIRequest{Model: "gpt-6.3-astra", Messages: []dto.Message{{Role: "user", Content: "hello"}}}
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+			common.SetContextKey(c, constant.ContextKeyChannelType, channel)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.openai.com")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, channelSettings)
+			common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"reasoning_effort": "persistent"})
+			info := relaycommon.GenRelayInfoOpenAI(c, req)
+			apiErr := TextHelper(c, info)
+			if !channelSettings.PreferResponses {
+				require.ErrorContains(t, apiErr, "Responses upstream")
+				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				assert.Nil(t, probe.body)
+				return
+			}
+			require.ErrorContains(t, apiErr, "end of capture")
+			assert.JSONEq(t, `{"experimental":{"persistent":{"deadline":"24h"}}}`, gjson.GetBytes(probe.body, "reasoning").Raw)
+			assert.JSONEq(t, `[{"type":"clock"}]`, gjson.GetBytes(probe.body, "tools").Raw)
+			assert.Equal(t, "persistent", info.ReasoningEffort)
+		})
+	}
+}
+
+func TestPersistentResponsesDestination(t *testing.T) {
+	disableGlobalPassThrough(t)
+	const tool = `{"type":"function","name":"clock","parameters":{"type":"integer","const":9007199254740993}}`
+	const public = `{"experimental":{"persistent":{"deadline":"24h"},"other":false}}`
+	const disabled = `{"effort":"disabled"}`
+	const alias = `{"effort":"persistent","experimental":{"other":false}}`
+	for _, tc := range []struct {
+		name                   string
+		channel                int
+		route, reasoning, want string
+		addClock               bool
+	}{
+		{"OpenAI missing clock", constant.ChannelTypeOpenAI, "", public, public, true},
+		{"public shorthand", constant.ChannelTypeOpenAI, "", alias, public, true},
+		{"OpenRouter native effort", constant.ChannelTypeOpenRouter, "", disabled, disabled, false},
+		{"third party route", constant.ChannelTypeAdvancedCustom, "https://api.openai.com.example/v1/responses", disabled, disabled, false},
+		{"Codex route", constant.ChannelTypeAdvancedCustom, "https://chatgpt.com/backend-api/codex/responses", alias, `{"effort":"disabled","experimental":{"other":false}}`, false},
+		{"public route", constant.ChannelTypeAdvancedCustom, "https://api.openai.com/v1/responses", disabled, `{"experimental":{"persistent":{"deadline":"24h"}}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"model":"gpt-6.3-astra","input":"work","tools":[` + tool + `],"reasoning":` + tc.reasoning + `}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal([]byte(raw), &req))
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, constant.GetChannelBaseURL(tc.channel))
+			if tc.route != "" {
+				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
+					IncomingPath: "/v1/responses", UpstreamPath: tc.route, Converter: relayconvert.ConverterNone,
+				}}}})
+			}
+			info := relaycommon.GenRelayInfoResponses(c, &req)
+			_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+			require.Nil(t, apiErr)
+			defer closer.Close()
+			wire, err := io.ReadAll(body)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, gjson.GetBytes(wire, "reasoning").Raw)
+			if tc.want == disabled {
+				assert.Equal(t, "disabled", info.ReasoningEffort)
+			}
+			wantTools := tool
+			if tc.addClock {
+				wantTools += `,{"type":"clock"}`
+			}
+			assert.Equal(t, "["+wantTools+"]", gjson.GetBytes(wire, "tools").Raw)
+		})
+	}
+}
+
+func TestPersistentResponsesWebSocket(t *testing.T) {
+	disableGlobalPassThrough(t)
+	for _, tc := range []struct {
+		channel             int
+		effort, want, tools string
+	}{
+		{constant.ChannelTypeCodex, "persistent", `{"effort":"disabled"}`, ""},
+		{constant.ChannelTypeCodex, "disabled", `{"effort":"disabled"}`, ""},
+		{constant.ChannelTypeOpenAI, "disabled", `{"experimental":{"persistent":{"deadline":"24h"}}}`, `[{"type":"clock"}]`},
+	} {
+		t.Run(constant.ChannelTypeNames[tc.channel]+"/"+tc.effort, func(t *testing.T) {
+			create, _, err := normalizeResponsesWSTestMessage([]byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"` + tc.effort + `"}}`))
+			require.NoError(t, err)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, create.Request.Model)
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, constant.GetChannelBaseURL(tc.channel))
+			info := relaycommon.GenRelayInfoResponses(c, &create.Request)
+			wire, apiErr := buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, "")
+			require.Nil(t, apiErr)
+			assert.Equal(t, "response.create", gjson.GetBytes(wire, "type").Str)
+			assert.JSONEq(t, tc.want, gjson.GetBytes(wire, "reasoning").Raw)
+			assert.Equal(t, tc.tools, gjson.GetBytes(wire, "tools").Raw)
+			assert.Equal(t, "persistent", info.ReasoningEffort)
+		})
+	}
 }
 
 func TestPrepareResponsesRequestCompactionInput(t *testing.T) {

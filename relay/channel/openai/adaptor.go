@@ -695,8 +695,9 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	if preserveSuffix {
 		effort = ""
 	}
+	// Don't reapply an origin suffix after the host has resolved mapped modifiers.
 	originEffort := ""
-	if info != nil && !preserveSuffix {
+	if info != nil && !preserveSuffix && info.ReasoningState() == nil && info.OriginModelName != request.Model {
 		originEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
 	}
 	crossProtocol := info != nil && len(info.RequestConversionChain) > 1
@@ -731,8 +732,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	if err := mergeSuffix(request.Model, effort); err != nil {
 		return nil, kitreasoning.AsClientError(err)
 	}
-	if !preserveSuffix && info != nil && info.OriginModelName != request.Model {
-		originEffort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
+	if originEffort != "" {
 		if err := mergeSuffix(info.OriginModelName, originEffort); err != nil {
 			return nil, kitreasoning.AsClientError(err)
 		}
@@ -743,7 +743,8 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			info.UpstreamModelName = originModel
 		}
 	}
-	if currentIntent.HasStrength() && !request.Reasoning.HasPersistentConfig() {
+	// Keep native Persistent controls intact until the final destination is known.
+	if currentIntent.HasStrength() && request.Reasoning.ResponsesEffort() != string(kitreasoning.EffortPersistent) {
 		wireEffort := kitreasoning.OpenAIEffort(request.Model, currentIntent)
 		if wireEffort == "" {
 			request.Reasoning = nil

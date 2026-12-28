@@ -1,13 +1,17 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -15,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
@@ -89,12 +94,6 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 }
 
 func prepareResponsesBody(c *gin.Context, info *relaycommon.RelayInfo, adaptor relaychannel.Adaptor, request *dto.OpenAIResponsesRequest, outboundApplied bool) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
-	if r := request.Reasoning; r != nil && r.Effort != "" && r.HasPersistentConfig() {
-		return nil, nil, types.NewErrorWithStatusCode(
-			fmt.Errorf("reasoning.experimental.persistent and reasoning.effort cannot be used together"),
-			types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry(),
-		)
-	}
 	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 	if err != nil {
 		return nil, nil, newConvertRequestFailedError(c, info, err)
@@ -137,4 +136,86 @@ func prepareResponsesBody(c *gin.Context, info *relaycommon.RelayInfo, adaptor r
 		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	return body, closer, nil
+}
+
+// Persistent is a mode, not a fixed effort. Resolve its wire representation
+// only after the final protocol, route and parameter overrides are known.
+func finalizePersistentReasoning(info *relaycommon.RelayInfo, adaptor relaychannel.Adaptor, body []byte) ([]byte, *types.NewAPIError) {
+	format := info.GetFinalRequestRelayFormat()
+	if format != types.RelayFormatOpenAIResponses && format != types.RelayFormatOpenAI {
+		return body, nil
+	}
+	const persistent = string(reasoning.EffortPersistent)
+	if info.GetReasoningEffort() != persistent && !bytes.Contains(body, []byte(`"reasoning`)) && !bytes.Contains(body, []byte(`\u`)) {
+		return body, nil
+	}
+	if format == types.RelayFormatOpenAI {
+		effort, _ := relaycommon.ReasoningEffortFromJSON(format, body)
+		if strings.EqualFold(effort, persistent) {
+			return nil, types.NewErrorWithStatusCode(reasoning.ErrPersistentRequiresResponses, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		return body, nil
+	}
+
+	control := ojson.GetBytesNoCopy(body, "reasoning")
+	effort := control.Get("effort")
+	config := control.Get("experimental.persistent").IsObject()
+	if config && effort.Exists() {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("reasoning.experimental.persistent and reasoning.effort cannot be used together"),
+			types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry(),
+		)
+	}
+	rawEffort := strings.TrimSpace(effort.Str)
+	alias := strings.EqualFold(rawEffort, persistent)
+	codexWire := strings.EqualFold(rawEffort, "disabled")
+	if !config && !alias && !codexWire {
+		if info.GetReasoningEffort() == persistent {
+			info.SetReasoningEffort(effort.Str)
+		}
+		return body, nil
+	}
+
+	destination := info.GetChannelType()
+	if destination != constant.ChannelTypeCodex {
+		destination = officialOpenAIDestination(info, adaptor)
+	}
+	// A third-party endpoint may give "disabled" a different meaning.
+	if codexWire && destination == constant.ChannelTypeUnknown {
+		info.SetReasoningEffort(effort.Str)
+		return body, nil
+	}
+	info.SetReasoningEffort(persistent)
+	if !alias && destination != constant.ChannelTypeOpenAI {
+		return body, nil
+	}
+	doc := ojson.NewDoc(body)
+	if destination == constant.ChannelTypeCodex {
+		if err := relaycommon.SetJSONMember(doc, "reasoning", "effort", "disabled"); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+		return doc.Bytes(), nil
+	}
+	tools := doc.Get("tools")
+	if tools.Exists() && !tools.IsArray() && tools.Type != ojson.Null {
+		return nil, types.NewErrorWithStatusCode(fmt.Errorf("persistent reasoning requires tools to be an array"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	hasClock := tools.Get(`#(type=="clock")`).Exists()
+	if config && hasClock {
+		return body, nil
+	}
+	if !config {
+		if err := relaycommon.DeleteJSONMember(doc, "reasoning.effort"); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+		if err := doc.Set("reasoning.experimental.persistent.deadline", "24h"); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+	}
+	if !hasClock {
+		if err := doc.SetRaw("tools.-1", `{"type":"clock"}`); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+	}
+	return doc.Bytes(), nil
 }

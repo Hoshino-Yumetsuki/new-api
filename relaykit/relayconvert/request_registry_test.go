@@ -643,7 +643,8 @@ func TestReasoningEffortOnUpstreamWire(t *testing.T) {
 		model, effort, want string
 	}{
 		{chat, responses, "gpt-5.2", "high", `{"effort":"high"}`},
-		{chat, responses, "gpt-6.3-astra", "persistent", `{"effort":"disabled"}`},
+		// The host selects the Persistent wire format once it knows the destination.
+		{chat, responses, "gpt-6.3-astra", "persistent", `{"effort":"persistent"}`},
 		{chat, claude, "claude-opus-5-5", "minimal", `{"effort":"low"}`},
 		{chat, gemini, "models/gemini-2.5-flash", "medium", `{"thinkingBudget":8192}`},
 		{responses, chat, "gpt-5", "none", `"minimal"`},
@@ -694,6 +695,16 @@ func TestReasoningEffortOnUpstreamWire(t *testing.T) {
 }
 
 func TestPersistentRequiresResponsesUpstream(t *testing.T) {
+	t.Run("Gemini mapped to Responses through Chat", func(t *testing.T) {
+		req := &dto.GeminiChatRequest{Contents: []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: "hello"}}}}}
+		info := &convmeta.Values{OriginModelName: "gemini-3.7-flash", UpstreamModelName: "gpt-6.3-astra", ChannelMetaAttached: true,
+			ReasoningConversion: &dto.ReasoningConversionState{Mode: "enabled", Effort: "persistent"}}
+		result, err := ConvertRequest(t.Context(), info, types.RelayFormatOpenAIResponses, req)
+		require.NoError(t, err)
+		out := result.Value.(*dto.OpenAIResponsesRequest)
+		require.NotNil(t, out.Reasoning)
+		assert.Equal(t, "persistent", out.Reasoning.Effort)
+	})
 	for _, tc := range []struct {
 		target types.RelayFormat
 		model  string
@@ -1010,6 +1021,13 @@ func TestResponsesConfigurationUpdateConversion(t *testing.T) {
 				t.Fatalf("unexpected request type %T", result.Value)
 			}
 			assert.Equal(t, "low", req.Reasoning.Effort)
+
+			req.Reasoning = &dto.Reasoning{Experimental: map[string]json.RawMessage{"persistent": json.RawMessage(`{"deadline":"24h"}`)}}
+			info = &convmeta.Values{ConversionChain: []types.RelayFormat{types.RelayFormatOpenAIResponses}, ChannelMetaAttached: true, UpstreamModelName: tc.model}
+			_, err = ConvertRequest(nil, info, tc.target, req)
+			require.NoError(t, err)
+			assert.Equal(t, "high", info.GetReasoningEffort())
+			assert.True(t, req.Reasoning.HasPersistentConfig(), "history must not mutate the retry request")
 		})
 	}
 }

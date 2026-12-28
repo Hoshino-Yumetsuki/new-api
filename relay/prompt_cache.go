@@ -16,9 +16,31 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Decide on the effective destination. An Advanced Custom route can override
-// its base URL and a parameter override can replace the mapped model. Azure
-// deployment names and third-party model aliases don't establish capability.
+// An Advanced Custom route can override its base URL. Model aliases and
+// compatible third-party endpoints don't establish official API semantics.
+func officialOpenAIDestination(info *relaycommon.RelayInfo, adaptor channel.Adaptor) int {
+	target, err := adaptor.GetRequestURL(info)
+	if err != nil {
+		return constant.ChannelTypeUnknown
+	}
+	endpoint, err := url.Parse(target)
+	if err != nil || endpoint.Scheme != "https" || (endpoint.Port() != "" && endpoint.Port() != "443") {
+		return constant.ChannelTypeUnknown
+	}
+	path := "/" + strings.Trim(endpoint.EscapedPath(), "/")
+	switch strings.ToLower(endpoint.Hostname()) {
+	case "chatgpt.com":
+		if path == "/backend-api/codex/responses" || path == "/backend-api/codex/responses/compact" {
+			return constant.ChannelTypeCodex
+		}
+	case "api.openai.com":
+		if path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/responses/compact" {
+			return constant.ChannelTypeOpenAI
+		}
+	}
+	return constant.ChannelTypeUnknown
+}
+
 func unsupportedPromptCacheHints(info *relaycommon.RelayInfo, adaptor channel.Adaptor, body []byte) ([]string, error) {
 	format := info.GetFinalRequestRelayFormat()
 	if format != types.RelayFormatOpenAI && format != types.RelayFormatOpenAIResponses {
@@ -32,29 +54,14 @@ func unsupportedPromptCacheHints(info *relaycommon.RelayInfo, adaptor channel.Ad
 	if !bytes.Contains(body, []byte("prompt_cache_")) && !bytes.Contains(body, []byte(`\u`)) {
 		return nil, nil
 	}
-	target, err := adaptor.GetRequestURL(info)
-	if err != nil {
-		return nil, nil
-	}
-	endpoint, err := url.Parse(target)
-	if err != nil || endpoint.Scheme != "https" || (endpoint.Port() != "" && endpoint.Port() != "443") {
-		return nil, nil
-	}
-	path := "/" + strings.Trim(endpoint.EscapedPath(), "/")
-	switch strings.ToLower(endpoint.Hostname()) {
-	case "chatgpt.com":
-		if path != "/backend-api/codex/responses" && path != "/backend-api/codex/responses/compact" {
-			return nil, nil
-		}
+	switch officialOpenAIDestination(info, adaptor) {
+	case constant.ChannelTypeCodex:
 		paths, err := relayconvert.OpenAIPromptCacheHintPaths(body, format)
 		if err == nil && ojson.GetBytesNoCopy(body, "prompt_cache_retention").Exists() {
 			paths = append(paths, "prompt_cache_retention")
 		}
 		return paths, err
-	case "api.openai.com":
-		if path != "/v1/chat/completions" && path != "/v1/responses" && path != "/v1/responses/compact" {
-			return nil, nil
-		}
+	case constant.ChannelTypeOpenAI:
 		if !dto.RejectsOpenAIPromptCacheBreakpoints(ojson.GetBytesNoCopy(body, "model").String()) {
 			return nil, nil
 		}
@@ -91,6 +98,10 @@ func finalizeTextRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor ch
 		}
 		body = doc.Bytes()
 		info.RecordConversionDiagnostics(c, diagnostics)
+	}
+	body, apiErr := finalizePersistentReasoning(info, adaptor, body)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	return body, requestplugin.Egress(c, info, body)
 }

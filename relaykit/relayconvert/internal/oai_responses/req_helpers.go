@@ -99,6 +99,10 @@ func responsesReasoningForConversion(req *dto.OpenAIResponsesRequest, items []ma
 				return reasoning.Intent{}, nil, fmt.Errorf("invalid input[%d].reasoning.effort", i)
 			}
 			updated.Effort = effort
+			if updated.HasPersistentConfig() {
+				updated.Experimental = maps.Clone(updated.Experimental)
+				delete(updated.Experimental, "persistent")
+			}
 			copyReq.Reasoning = &updated
 		}
 	}

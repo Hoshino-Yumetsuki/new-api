@@ -1271,13 +1271,6 @@ type OpenAIResponsesRequest struct {
 
 func (r OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 	type Alias OpenAIResponsesRequest
-	// Codex names this mode "persistent" in its picker but sends "disabled"
-	// on the Responses wire. Keep the caller's intent intact for retries.
-	if r.Reasoning != nil && strings.EqualFold(strings.TrimSpace(r.Reasoning.Effort), "persistent") {
-		reasoning := *r.Reasoning
-		reasoning.Effort = "disabled"
-		r.Reasoning = &reasoning
-	}
 	if !IsQwenThinkingBudgetModel(r.Model) {
 		r.ThinkingBudget = nil
 	}
