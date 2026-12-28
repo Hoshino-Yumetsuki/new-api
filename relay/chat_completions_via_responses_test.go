@@ -78,6 +78,22 @@ func TestPrepareResponsesRequestRetainsConvertedAdaptor(t *testing.T) {
 	assert.Equal(t, []relaytypes.RelayFormat{relaytypes.RelayFormatOpenAIResponses, relaytypes.RelayFormatOpenAI}, info.RequestConversionChain)
 }
 
+func TestPersistentChatRequiresResponsesUpstream(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	request := &dto.GeneralOpenAIRequest{Model: "gpt-6.3-astra", ReasoningEffort: "persistent"}
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, request.Model)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	info := relaycommon.GenRelayInfoOpenAI(c, request)
+	info.InitChannelMeta(c)
+	adaptor := &openaichannel.Adaptor{}
+	_, err := adaptor.ConvertOpenAIRequest(c, info, request)
+	require.Error(t, err)
+	apiErr := newConvertRequestFailedError(c, info, err)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.ErrorContains(t, apiErr, "Responses upstream")
+}
+
 func TestResponsesUpstreamPolicy(t *testing.T) {
 	global := model_setting.GetGlobalSettings()
 	oldPolicy, oldPass := global.ChatCompletionsToResponsesPolicy, global.PassThroughRequestEnabled

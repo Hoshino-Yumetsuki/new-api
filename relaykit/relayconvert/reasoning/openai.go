@@ -12,8 +12,9 @@ import (
 // https://developers.openai.com/api/docs/models
 func OpenAIEffort(model string, intent Intent) Effort {
 	effort := EffectiveEffort(intent)
-	if effort == "" {
-		return ""
+	// Persistent is a mode, not a fixed strength to clamp to a model's range.
+	if effort == "" || effort == EffortPersistent {
+		return effort
 	}
 	var lowest, highest Effort
 	switch dto.OpenAIBaseModel(strings.TrimPrefix(model, "openai/")) {

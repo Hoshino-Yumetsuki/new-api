@@ -89,6 +89,12 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 }
 
 func prepareResponsesBody(c *gin.Context, info *relaycommon.RelayInfo, adaptor relaychannel.Adaptor, request *dto.OpenAIResponsesRequest, outboundApplied bool) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	if r := request.Reasoning; r != nil && r.Effort != "" && r.HasPersistentConfig() {
+		return nil, nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("reasoning.experimental.persistent and reasoning.effort cannot be used together"),
+			types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry(),
+		)
+	}
 	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 	if err != nil {
 		return nil, nil, newConvertRequestFailedError(c, info, err)

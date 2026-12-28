@@ -286,7 +286,7 @@
       "post": {
         "summary": "创建响应 (OpenAI Responses API)",
         "deprecated": false,
-        "description": "OpenAI Responses API，用于创建模型响应。\n支持多轮对话、工具调用、推理等功能。\n",
+        "description": "OpenAI Responses API，用于创建模型响应。\n支持多轮对话、工具调用、推理等功能。\n\n在支持 Persistent 的模型上，设置 `reasoning.effort` 为 `persistent`，网关按 Codex 协议发送 `disabled`。也可以直接传入 Codex 的 `disabled`。关闭推理使用 `none`。请求体透传模式不改写参数。\n\n使用 OpenAI 官方格式时，设置 `reasoning.experimental.persistent.deadline` 为 `24h`，在 `tools` 中包含 `{\"type\":\"clock\"}`，并省略 `reasoning.effort`。",
         "operationId": "createResponse",
         "tags": [
           "OpenAI格式(Responses)"
@@ -2829,11 +2829,16 @@
           "reasoning_effort": {
             "type": "string",
             "enum": [
+              "none",
+              "minimal",
               "low",
               "medium",
-              "high"
+              "high",
+              "xhigh",
+              "max",
+              "persistent"
             ],
-            "description": "推理强度 (用于支持推理的模型)"
+            "description": "推理强度。Persistent 需要使用支持该模式的 Responses 上游，并启用 Chat 转 Responses。"
           },
           "modalities": {
             "type": "array",
@@ -3121,10 +3126,31 @@
               "effort": {
                 "type": "string",
                 "enum": [
+                  "none",
+                  "minimal",
                   "low",
                   "medium",
-                  "high"
+                  "high",
+                  "xhigh",
+                  "max",
+                  "persistent",
+                  "disabled"
                 ]
+              },
+              "experimental": {
+                "type": "object",
+                "properties": {
+                  "persistent": {
+                    "type": "object",
+                    "required": ["deadline"],
+                    "properties": {
+                      "deadline": {
+                        "type": "string",
+                        "enum": ["24h"]
+                      }
+                    }
+                  }
+                }
               },
               "summary": {
                 "type": "string"

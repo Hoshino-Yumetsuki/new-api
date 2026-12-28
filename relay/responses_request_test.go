@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -25,6 +26,79 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestPrepareResponsesRequestPersistent(t *testing.T) {
+	const official = `{"experimental":{"persistent":{"deadline":"24h"},"other":false},"summary":"auto","context":"auto"}`
+	const tools = `[{"type":"clock"},{"type":"function","name":"lookup","parameters":{"type":"object"}}]`
+	for _, tc := range []struct {
+		name, reasoning, want, effort string
+		modifier                      string
+		passthrough, conflict         bool
+	}{
+		{name: "picker alias", reasoning: `{"effort":"persistent","summary":"auto"}`, want: `{"effort":"disabled","summary":"auto"}`, effort: "persistent"},
+		{name: "Codex wire value", reasoning: `{"effort":"disabled"}`, want: `{"effort":"disabled"}`, effort: "persistent"},
+		{name: "official persistent", reasoning: official, want: official, effort: "persistent"},
+		{name: "ordinary disabled thinking", reasoning: `{"effort":"none"}`, want: `{"effort":"none"}`, effort: "none"},
+		{name: "modifier selects persistent", modifier: "@effort:persistent", reasoning: `{"effort":"low"}`, want: `{"effort":"disabled"}`, effort: "persistent"},
+		{name: "modifier overrides wire alias", modifier: "@effort:high", reasoning: `{"effort":"disabled"}`, want: `{"effort":"high"}`, effort: "high"},
+		{name: "modifier keeps official config", modifier: "@effort:persistent", reasoning: official, want: official, effort: "persistent"},
+		{name: "modifier overrides official config", modifier: "@effort:high", reasoning: official, want: `{"effort":"high","experimental":{"other":false},"summary":"auto","context":"auto"}`, effort: "high"},
+		{name: "conflicting controls", reasoning: `{"effort":"high","experimental":{"persistent":{"deadline":"24h"}}}`, conflict: true},
+		{name: "passthrough keeps bytes", reasoning: `{"effort":"persistent"}`, passthrough: true},
+	} {
+		for channel, channelType := range map[string]int{"openai": constant.ChannelTypeOpenAI, "codex": constant.ChannelTypeCodex} {
+			t.Run(channel+"/"+tc.name, func(t *testing.T) {
+				model := "gpt-6.3-astra" + tc.modifier
+				raw := `{"model":"` + model + `","input":"work","tools":` + tools + `,"reasoning":` + tc.reasoning + `}`
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+				c.Request.Header.Set("Content-Type", "application/json")
+				t.Cleanup(func() { common.CleanupBodyStorage(c) })
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
+				common.SetContextKey(c, constant.ContextKeyChannelType, channelType)
+				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+				req, err := helper.GetAndValidateResponsesRequest(c)
+				require.NoError(t, err)
+				info := relaycommon.GenRelayInfoResponses(c, req)
+				_, body, closer, apiErr := PrepareResponsesRequest(c, info, req)
+				if tc.conflict {
+					require.NotNil(t, apiErr)
+					assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+					return
+				}
+				require.Nil(t, apiErr)
+				defer closer.Close()
+				wire, err := io.ReadAll(body)
+				require.NoError(t, err)
+				if tc.passthrough {
+					assert.Equal(t, raw, string(wire))
+					return
+				}
+				assert.JSONEq(t, tc.want, gjson.GetBytes(wire, "reasoning").Raw)
+				assert.JSONEq(t, tools, gjson.GetBytes(wire, "tools").Raw)
+				assert.Equal(t, tc.effort, info.ReasoningEffort)
+				original, err := common.Marshal(req.Reasoning)
+				require.NoError(t, err)
+				assert.JSONEq(t, tc.reasoning, string(original), "retry must see the original request")
+			})
+		}
+	}
+}
+
+func TestPersistentResponsesWebSocket(t *testing.T) {
+	create, _, err := normalizeResponsesWSTestMessage([]byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"persistent"}}`))
+	require.NoError(t, err)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, create.Request.Model)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeCodex)
+	info := relaycommon.GenRelayInfoResponses(c, &create.Request)
+	wire, apiErr := buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, "")
+	require.Nil(t, apiErr)
+	assert.Equal(t, "response.create", gjson.GetBytes(wire, "type").Str)
+	assert.Equal(t, "disabled", gjson.GetBytes(wire, "reasoning.effort").Str)
+	assert.Equal(t, "persistent", info.ReasoningEffort)
+}
 
 func TestPrepareResponsesRequestCompactionInput(t *testing.T) {
 	const history = `[

@@ -586,8 +586,8 @@ func reasoningEffortFromRequest(request dto.Request) string {
 			}
 		}
 	case *dto.OpenAIResponsesRequest:
-		if req != nil && req.Reasoning != nil {
-			effort = req.Reasoning.Effort
+		if req != nil {
+			effort = req.Reasoning.ResponsesEffort()
 		}
 	case *dto.ClaudeRequest:
 		if req != nil {

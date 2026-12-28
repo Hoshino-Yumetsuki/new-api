@@ -2696,6 +2696,21 @@ func TestApplyParamOverrideWithRelayInfoSynchronizesReasoningEffort(t *testing.T
 		expected      string
 	}{
 		{
+			name:          "Responses wire alias is not thinking off",
+			relayFormat:   types.RelayFormatOpenAIResponses,
+			initialEffort: "high",
+			input:         `{"reasoning":{"effort":"high"}}`,
+			operation:     map[string]any{"mode": "set", "path": "reasoning.effort", "value": "disabled"},
+			expected:      "persistent",
+		},
+		{
+			name:        "Responses experimental deadline",
+			relayFormat: types.RelayFormatOpenAIResponses,
+			input:       `{"reasoning":{"summary":"auto"}}`,
+			operation:   map[string]any{"mode": "set", "path": "reasoning.experimental.persistent.deadline", "value": "24h"},
+			expected:    "persistent",
+		},
+		{
 			name:          "Responses set",
 			relayFormat:   types.RelayFormatOpenAIResponses,
 			initialEffort: "high",

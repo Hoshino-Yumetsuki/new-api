@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	sharedgemini "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -478,6 +479,7 @@ func TestReasoningEffortOnUpstreamWire(t *testing.T) {
 		model, effort, want string
 	}{
 		{chat, responses, "gpt-5.2", "high", `{"effort":"high"}`},
+		{chat, responses, "gpt-6.3-astra", "persistent", `{"effort":"disabled"}`},
 		{chat, claude, "claude-opus-5-5", "minimal", `{"effort":"low"}`},
 		{chat, gemini, "models/gemini-2.5-flash", "medium", `{"thinkingBudget":8192}`},
 		{responses, chat, "gpt-5", "none", `"minimal"`},
@@ -523,6 +525,28 @@ func TestReasoningEffortOnUpstreamWire(t *testing.T) {
 				control = kitutil.ObjectMember(kitutil.ObjectMember(wire, "generationConfig"), "thinkingConfig")
 			}
 			assert.JSONEq(t, tc.want, string(control))
+		})
+	}
+}
+
+func TestPersistentRequiresResponsesUpstream(t *testing.T) {
+	for _, tc := range []struct {
+		target types.RelayFormat
+		model  string
+	}{
+		{types.RelayFormatOpenAI, "gpt-6.3-astra"},
+		{types.RelayFormatClaude, "claude-sonnet-4-6"},
+		{types.RelayFormatGemini, "gemini-2.5-flash"},
+	} {
+		t.Run(string(tc.target), func(t *testing.T) {
+			for _, raw := range []string{`{"effort":"disabled"}`, `{"effort":"persistent"}`, `{"experimental":{"persistent":{"deadline":"24h"}}}`} {
+				req := &dto.OpenAIResponsesRequest{Model: tc.model, Input: json.RawMessage(`"hi"`)}
+				require.NoError(t, kitutil.UnmarshalJsonStr(raw, &req.Reasoning))
+				info := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: tc.model}
+				_, err := ConvertRequest(t.Context(), info, tc.target, req)
+				require.ErrorIs(t, err, reasoning.ErrPersistentRequiresResponses)
+				assert.True(t, reasoning.IsClientError(err))
+			}
 		})
 	}
 }

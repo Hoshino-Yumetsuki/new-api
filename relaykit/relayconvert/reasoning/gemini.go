@@ -91,6 +91,9 @@ func RenderGemini(model string, intent Intent, maxOutputTokens *uint, adapterBud
 	if intent.IsEmpty() {
 		return GeminiRender{Diagnostics: diagnostics}, nil
 	}
+	if intent.Effort == EffortPersistent {
+		return GeminiRender{}, ErrPersistentRequiresResponses
+	}
 
 	capabilities := geminiCapabilitiesFor(model)
 	if capabilities.kind == geminiThinkingNotConfigurable {

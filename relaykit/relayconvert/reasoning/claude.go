@@ -127,6 +127,9 @@ func RenderClaude(model string, intent Intent, maxTokens *uint, adapterBudgetPer
 		}
 		diagnostics = append(diagnostics, normalizeDiagnostics...)
 	}
+	if intent.Effort == EffortPersistent {
+		return ClaudeRender{}, ErrPersistentRequiresResponses
+	}
 	capabilities := claudeCapabilitiesFor(model)
 	if !intent.HasStrength() {
 		if intent.IncludeThoughts != nil && capabilities.adaptive && capabilities.defaultThinking {

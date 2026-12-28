@@ -14,13 +14,14 @@ import (
 type Effort string
 
 const (
-	EffortNone    Effort = "none"
-	EffortMinimal Effort = "minimal"
-	EffortLow     Effort = "low"
-	EffortMedium  Effort = "medium"
-	EffortHigh    Effort = "high"
-	EffortXHigh   Effort = "xhigh"
-	EffortMax     Effort = "max"
+	EffortNone       Effort = "none"
+	EffortMinimal    Effort = "minimal"
+	EffortLow        Effort = "low"
+	EffortMedium     Effort = "medium"
+	EffortHigh       Effort = "high"
+	EffortXHigh      Effort = "xhigh"
+	EffortMax        Effort = "max"
+	EffortPersistent Effort = "persistent"
 )
 
 type Mode string
@@ -68,9 +69,10 @@ const (
 )
 
 var (
-	ErrEffortConflict      = errors.New("reasoning settings conflict")
-	ErrUnsupportedEffort   = errors.New("unsupported reasoning effort")
-	ErrThinkingNotDisabled = errors.New("thinking cannot be disabled")
+	ErrEffortConflict              = errors.New("reasoning settings conflict")
+	ErrUnsupportedEffort           = errors.New("unsupported reasoning effort")
+	ErrPersistentRequiresResponses = fmt.Errorf("%w: persistent reasoning requires a Responses upstream", ErrUnsupportedEffort)
+	ErrThinkingNotDisabled         = errors.New("thinking cannot be disabled")
 )
 
 // Intent is the protocol-independent part of a request's reasoning controls.
@@ -128,11 +130,19 @@ func ParseEffort(value string) (Effort, error) {
 		return "", nil
 	}
 	switch effort {
-	case EffortNone, EffortMinimal, EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax:
+	case EffortNone, EffortMinimal, EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax, EffortPersistent:
 		return effort, nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedEffort, value)
 	}
+}
+
+func parseFixedEffort(value string) (Effort, error) {
+	effort, err := ParseEffort(value)
+	if effort == EffortPersistent {
+		return "", ErrPersistentRequiresResponses
+	}
+	return effort, err
 }
 
 // reasoningDiagnostic describes a best-effort resolution between reasoning
@@ -459,6 +469,9 @@ func ApplyToOpenAIChat(req *dto.GeneralOpenAIRequest, intent Intent) error {
 		return err
 	}
 
+	if intent.Effort == EffortPersistent {
+		return ErrPersistentRequiresResponses
+	}
 	if effort := OpenAIEffort(req.Model, intent); effort != "" {
 		req.ReasoningEffort = string(effort)
 	}
@@ -518,8 +531,8 @@ func FromOpenAIResponses(req *dto.OpenAIResponsesRequest) (Intent, []types.Conve
 	var intent Intent
 	if req.Reasoning != nil {
 		intent.Source = SourceExplicit
-		if req.Reasoning.Effort != "" {
-			effort, err := ParseEffort(req.Reasoning.Effort)
+		if raw := req.Reasoning.ResponsesEffort(); raw != "" {
+			effort, err := ParseEffort(raw)
 			if err != nil {
 				return Intent{}, nil, err
 			}
@@ -545,9 +558,9 @@ func FromOpenAIResponses(req *dto.OpenAIResponsesRequest) (Intent, []types.Conve
 		Source:          SourcePivot,
 		BudgetSource:    SourcePivot,
 	}
-	if req.Reasoning != nil && req.Reasoning.Effort != "" {
+	if intent.Effort != "" {
 		pivotEffort := OpenAIEffort(req.Model, pivot)
-		if Effort(req.Reasoning.Effort) == pivotEffort {
+		if intent.Effort == pivotEffort {
 			intent.Effort = ""
 			intent.Mode = ModeUnset
 		}
@@ -603,7 +616,7 @@ func FromClaude(req *dto.ClaudeRequest) (Intent, []types.ConversionDiagnostic, e
 			return Intent{}, nil, fmt.Errorf("invalid Claude output_config: %w", err)
 		}
 		if output.Effort != "" {
-			effort, err := ParseEffort(output.Effort)
+			effort, err := parseFixedEffort(output.Effort)
 			if err != nil {
 				return Intent{}, nil, err
 			}
@@ -622,7 +635,7 @@ func FromClaude(req *dto.ClaudeRequest) (Intent, []types.ConversionDiagnostic, e
 				return Intent{}, nil, fmt.Errorf("invalid Claude messages[%d].output_config: %w", index, err)
 			}
 			if output.Effort != "" {
-				effort, err := ParseEffort(output.Effort)
+				effort, err := parseFixedEffort(output.Effort)
 				if err != nil {
 					return Intent{}, nil, err
 				}
@@ -679,7 +692,7 @@ func FromGemini(req *dto.GeminiChatRequest) (Intent, []types.ConversionDiagnosti
 		BudgetSource:    SourceNative,
 	}
 	if config.ThinkingLevel != "" {
-		effort, err := ParseEffort(config.ThinkingLevel)
+		effort, err := parseFixedEffort(config.ThinkingLevel)
 		if err != nil {
 			return Intent{}, nil, err
 		}

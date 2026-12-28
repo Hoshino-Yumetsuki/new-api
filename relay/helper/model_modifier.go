@@ -74,7 +74,7 @@ func parseExplicitModelModifiers(modelName string) (parsedModelModifiers, error)
 			effort, err := reasoning.ParseEffort(modifier.Value)
 			if err != nil || effort == "" {
 				return parsedModelModifiers{}, modelModifierClientError(
-					fmt.Sprintf("invalid effort modifier value %q: must be one of none/low/medium/high/xhigh/max", modifier.Value),
+					fmt.Sprintf("invalid effort modifier value %q: must be one of none/minimal/low/medium/high/xhigh/max/persistent", modifier.Value),
 				)
 			}
 			if effort == reasoning.EffortNone {
@@ -237,7 +237,12 @@ func applyModelControls(req dto.Request, parsed parsedModelModifiers) error {
 				if request.Reasoning == nil {
 					request.Reasoning = &dto.Reasoning{}
 				}
-				request.Reasoning.Effort = string(parsed.intent.Effort)
+				if parsed.intent.Effort == reasoning.EffortPersistent && request.Reasoning.HasPersistentConfig() {
+					request.Reasoning.Effort = ""
+				} else {
+					delete(request.Reasoning.Experimental, "persistent")
+					request.Reasoning.Effort = string(parsed.intent.Effort)
+				}
 			} else if request.Reasoning != nil && parsed.intent.BudgetTokens == nil {
 				request.Reasoning.Effort = ""
 			}

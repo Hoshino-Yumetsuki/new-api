@@ -1179,6 +1179,13 @@ type OpenAIResponsesRequest struct {
 
 func (r OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 	type Alias OpenAIResponsesRequest
+	// Codex names this mode "persistent" in its picker but sends "disabled"
+	// on the Responses wire. Keep the caller's intent intact for retries.
+	if r.Reasoning != nil && strings.EqualFold(strings.TrimSpace(r.Reasoning.Effort), "persistent") {
+		reasoning := *r.Reasoning
+		reasoning.Effort = "disabled"
+		r.Reasoning = &reasoning
+	}
 	if !IsQwenThinkingBudgetModel(r.Model) {
 		r.ThinkingBudget = nil
 	}
@@ -1268,10 +1275,27 @@ func (r *OpenAIResponsesRequest) GetToolsMap() []map[string]any {
 }
 
 type Reasoning struct {
-	Effort  string          `json:"effort,omitempty"`
-	Summary string          `json:"summary,omitempty"`
-	Mode    json.RawMessage `json:"mode,omitempty"`
-	Context json.RawMessage `json:"context,omitempty"`
+	Effort       string                     `json:"effort,omitempty"`
+	Summary      string                     `json:"summary,omitempty"`
+	Mode         json.RawMessage            `json:"mode,omitempty"`
+	Context      json.RawMessage            `json:"context,omitempty"`
+	Experimental map[string]json.RawMessage `json:"experimental,omitempty"`
+}
+
+func (r *Reasoning) HasPersistentConfig() bool {
+	return r != nil && kitutil.GetJsonType(r.Experimental["persistent"]) == "object"
+}
+
+// ResponsesEffort keeps the Codex wire alias separate from disabling thinking ("none").
+func (r *Reasoning) ResponsesEffort() string {
+	if r == nil {
+		return ""
+	}
+	effort := strings.TrimSpace(r.Effort)
+	if strings.EqualFold(effort, "disabled") || strings.EqualFold(effort, "persistent") || r.HasPersistentConfig() {
+		return "persistent"
+	}
+	return effort
 }
 
 type Input struct {

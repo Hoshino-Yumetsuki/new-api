@@ -419,6 +419,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		}
 	}
 
+	if strings.EqualFold(info.ReasoningEffort, string(kitreasoning.EffortPersistent)) {
+		return nil, kitreasoning.AsClientError(kitreasoning.ErrPersistentRequiresResponses)
+	}
 	capabilities := dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort)
 	if capabilities.UseMaxCompletionTokens {
 		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
@@ -690,11 +693,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	crossProtocol := info != nil && len(info.RequestConversionChain) > 1
 	if (info == nil || info.ChannelType != constant.ChannelTypeOpenRouter) && !crossProtocol && effort == "" && originEffort == "" && request.ReasoningConversion == nil && info.ReasoningState() == nil {
 		if info != nil {
-			rawEffort := ""
-			if request.Reasoning != nil {
-				rawEffort = request.Reasoning.Effort
-			}
-			info.SetReasoningEffort(rawEffort)
+			info.SetReasoningEffort(request.Reasoning.ResponsesEffort())
 		}
 		return request, nil
 	}
@@ -735,7 +734,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			info.UpstreamModelName = originModel
 		}
 	}
-	if currentIntent.HasStrength() {
+	if currentIntent.HasStrength() && !request.Reasoning.HasPersistentConfig() {
 		wireEffort := kitreasoning.OpenAIEffort(request.Model, currentIntent)
 		if wireEffort == "" {
 			request.Reasoning = nil

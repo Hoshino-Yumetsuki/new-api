@@ -290,7 +290,11 @@ func ReasoningEffortFromJSON(format types.RelayFormat, data []byte) (string, boo
 		}
 		return "", false
 	case types.RelayFormatOpenAIResponses:
-		return firstStringValue(data, "reasoning.effort")
+		effort, exists := firstStringValue(data, "reasoning.effort")
+		if strings.EqualFold(effort, "disabled") || strings.EqualFold(effort, "persistent") || ojson.GetBytesNoCopy(data, "reasoning.experimental.persistent").IsObject() {
+			return string(kitreasoning.EffortPersistent), true
+		}
+		return effort, exists
 	case types.RelayFormatClaude:
 		if effort, exists := firstStringValue(data, "output_config.effort"); exists && effort != "" {
 			return effort, true
