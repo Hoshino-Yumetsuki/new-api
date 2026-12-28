@@ -84,6 +84,10 @@ func (s *ResponsesToClaudeStreamState) ConvertChunk(event *dto.ResponsesStreamRe
 	}
 
 	s.applyResponseMetadata(event.Response)
+	if event.IsFailure() {
+		s.done = true
+		return nil, s.Usage, responsesStreamError(event)
+	}
 	switch event.Type {
 	case responsesEventCreated:
 		return s.ensureMessageStart(estimatedInputTokens), s.Usage, nil
@@ -110,9 +114,6 @@ func (s *ResponsesToClaudeStreamState) ConvertChunk(event *dto.ResponsesStreamRe
 		return s.updateTool(block, delta, snapshot, estimatedInputTokens), s.Usage, nil
 	case responsesEventCompleted, responsesEventDone, responsesEventIncomplete:
 		return s.finish(responsesTerminalResponse(event), estimatedInputTokens), s.Usage, nil
-	case responsesEventFailed, responsesEventError, responsesEventLegacyError:
-		s.done = true
-		return nil, s.Usage, responsesStreamError(event)
 	}
 	kind, index, text, snapshot := responsesEventTextPart(event)
 	if kind == "" {
@@ -409,14 +410,21 @@ func (s *ResponsesToClaudeStreamState) appendAnnotations(block *responsesClaudeS
 
 func (s *ResponsesToClaudeStreamState) finish(response *dto.OpenAIResponsesResponse, estimatedInputTokens int) []*dto.ClaudeResponse {
 	responses := make([]*dto.ClaudeResponse, 0)
+	_, incomplete := ResponsesFinishReasonFromStatus(response)
 	if response != nil {
 		for outputIndex := range response.Output {
 			event := &dto.ResponsesStreamResponse{OutputIndex: &outputIndex, Item: &response.Output[outputIndex]}
+			if incomplete && isResponsesToolOutputType(event.Item.Type) {
+				item := s.items.findItem(event, "tool_use")
+				if block := s.itemBlocks[item][0]; block == nil || !block.Started {
+					continue
+				}
+			}
 			responses = append(responses, s.applyOutputItem(event, estimatedInputTokens, true)...)
 		}
 	}
 	for _, block := range s.blocks {
-		if block.Kind == "tool_use" && !block.Started {
+		if block.Kind == "tool_use" && !block.Started && !incomplete {
 			if block.CallID == "" {
 				block.CallID = block.ItemID
 			}

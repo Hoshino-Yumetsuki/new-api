@@ -203,10 +203,11 @@ func (c *ClaudeMessage) ParseContent() ([]ClaudeMediaMessage, error) {
 }
 
 type Tool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
-	Strict      *bool           `json:"strict,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	Strict       *bool           `json:"strict,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 type InputSchema struct {
@@ -288,7 +289,7 @@ func (c *ClaudeRequest) UnmarshalJSON(data []byte) error {
 	var fields struct {
 		requestFields
 		Tools                json.RawMessage `json:"tools,omitempty"`
-		PromptCacheKey       *string         `json:"prompt_cache_key"`
+		PromptCacheKey       json.RawMessage `json:"prompt_cache_key,omitempty"`
 		PromptCacheRetention json.RawMessage `json:"prompt_cache_retention"`
 		PromptCacheOptions   json.RawMessage `json:"prompt_cache_options"`
 	}
@@ -296,9 +297,14 @@ func (c *ClaudeRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*c = ClaudeRequest(fields.requestFields)
-	c.PromptCacheKey = fields.PromptCacheKey
 	c.PromptCacheRetention = fields.PromptCacheRetention
 	c.PromptCacheOptions = fields.PromptCacheOptions
+	if kitutil.GetJsonType(fields.PromptCacheKey) == "string" {
+		var key string
+		if err := kitutil.Unmarshal(fields.PromptCacheKey, &key); err == nil {
+			c.PromptCacheKey = &key
+		}
+	}
 	if len(fields.Tools) > 0 && kitutil.GetJsonType(fields.Tools) != "null" {
 		c.Tools = fields.Tools
 	}

@@ -176,11 +176,14 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		// responses-only models
 		if strings.Contains(strings.ToLower(testModel), "codex") {
 			requestPath = "/v1/responses"
-		} else if requestPath == "/v1/chat/completions" && channel.Type == constant.ChannelTypeOpenAI &&
-			service.ShouldChatCompletionsUseResponses(channel.Id, channel.Type, testModel, channel.GetSetting()) {
-			endpointType = string(constant.EndpointTypeOpenAIResponse)
-			requestPath = "/v1/responses"
 		}
+	}
+	// Apply the relay policy only to the automatic Chat default. An explicit
+	// endpoint tests that protocol even when the relay would convert it.
+	if endpointType == "" && !providerChannel && requestPath == "/v1/chat/completions" &&
+		service.ShouldChatCompletionsUseResponses(channel.Id, channel.Type, testModel, channel.GetSetting()) {
+		endpointType = string(constant.EndpointTypeOpenAIResponse)
+		requestPath = "/v1/responses"
 	}
 	// A task plugin channel tests on an endpoint its relay routes serve for the
 	// model: the default one when they serve it, else the first they serve.

@@ -102,6 +102,16 @@ func populateResponsesCloneFixture(t *testing.T, value reflect.Value, raw json.R
 			value.Set(reflect.New(value.Type().Elem()))
 		}
 		populateResponsesCloneFixture(t, value.Elem(), raw)
+	case reflect.Map:
+		require.Equal(t, reflect.TypeFor[map[string]json.RawMessage](), value.Type())
+		if value.IsNil() {
+			value.Set(reflect.MakeMap(value.Type()))
+		}
+		key := reflect.ValueOf("persistent")
+		if entry := value.MapIndex(key); entry.IsValid() && entry.Len() > 0 {
+			entry.Index(0).SetUint('!')
+		}
+		value.SetMapIndex(key, reflect.ValueOf(bytes.Clone(raw)))
 	case reflect.Slice:
 		require.Equal(t, reflect.TypeFor[json.RawMessage](), value.Type())
 		if value.Len() > 0 {

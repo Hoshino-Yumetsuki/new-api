@@ -24,7 +24,10 @@ func AppendRequestConversionFromRequest(info *RelayInfo, req any) {
 		return
 	}
 	info.AppendRequestConversion(format)
-	if format != types.RelayFormatOpenAIResponses || info.RelayFormat == format || info.WebSearchBillingKey != "" {
+	if format != types.RelayFormatOpenAIResponses || info.RelayFormat == format {
+		return
+	}
+	if info.WebSearchBillingKey != "" && info.WebSearchBillingKey != dto.BuildInToolWebSearchPreview {
 		return
 	}
 	// Converted requests skip GenRelayInfoResponses. Use the declared search

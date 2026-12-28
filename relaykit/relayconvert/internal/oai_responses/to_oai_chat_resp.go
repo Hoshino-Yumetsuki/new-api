@@ -1,6 +1,7 @@
 package oairesponses
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,9 +15,6 @@ const (
 	responsesEventCompleted                 = "response.completed"
 	responsesEventDone                      = "response.done"
 	responsesEventIncomplete                = "response.incomplete"
-	responsesEventFailed                    = "response.failed"
-	responsesEventError                     = "error"
-	responsesEventLegacyError               = "response.error"
 	responsesEventOutputTextDelta           = "response.output_text.delta"
 	responsesEventOutputTextDone            = "response.output_text.done"
 	responsesEventRefusalDelta              = "response.refusal.delta"
@@ -47,7 +45,7 @@ func ResponsesFinishReasonFromStatus(resp *dto.OpenAIResponsesResponse) (string,
 		return "", false
 	}
 
-	status := responseStatusString(resp)
+	status := resp.StatusString()
 	if status != "incomplete" {
 		return "", false
 	}
@@ -67,7 +65,7 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 		return nil, nil, errors.New("response is nil")
 	}
 
-	text := ExtractOutputTextFromResponses(resp)
+	text := ExtractAssistantTextFromResponses(resp)
 	reasoning := ExtractReasoningTextFromResponses(resp)
 
 	usage := UsageFromResponsesUsage(resp.Usage)
@@ -84,10 +82,7 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 			if name == "" {
 				continue
 			}
-			callId := strings.TrimSpace(out.CallId)
-			if callId == "" {
-				callId = strings.TrimSpace(out.ID)
-			}
+			callId := responsesToolCallID(out.CallId, out.ID)
 			if out.Type == responsesOutputTypeCustomToolCall {
 				toolCalls = append(toolCalls, dto.ToolCallResponse{
 					ID:   callId,
@@ -259,7 +254,18 @@ func usageFromResponsesUsage(src *dto.Usage, createBillingSnapshot bool) *dto.Us
 	return usage
 }
 
+// ExtractAssistantTextFromResponses excludes reasoning, which can have its own deltas.
+func ExtractAssistantTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
+	return extractOutputText(resp, false)
+}
+
+// ExtractOutputTextFromResponses keeps the full fallback for callers that
+// estimate usage when the upstream omits it.
 func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
+	return extractOutputText(resp, true)
+}
+
+func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool) string {
 	if resp == nil || len(resp.Output) == 0 {
 		return ""
 	}
@@ -281,12 +287,22 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 	if sb.Len() > 0 {
 		return sb.String()
 	}
-	for _, out := range resp.Output {
-		if out.Type == responsesOutputTypeReasoning || (out.Type == responsesOutputTypeMessage && !isResponsesAssistantMessage(&out)) {
+	for i := range resp.Output {
+		out := &resp.Output[i]
+		if out.Type == responsesOutputTypeReasoning {
+			if includeReasoning {
+				appendSeparatedText(&sb, reasoningOutputText(out))
+			}
+			continue
+		}
+		if out.Type == responsesOutputTypeMessage && !isResponsesAssistantMessage(out) {
 			continue
 		}
 		var outputText strings.Builder
 		for _, c := range out.Content {
+			if !includeReasoning && c.Type == "reasoning_text" {
+				continue
+			}
 			if c.Text != "" {
 				outputText.WriteString(c.Text)
 			}
@@ -587,24 +603,15 @@ func responsesReasoningSeparator(previous, next string) string {
 	}
 }
 
-func responseStatusString(resp *dto.OpenAIResponsesResponse) string {
-	if resp == nil || len(resp.Status) == 0 {
-		return ""
-	}
-	var status string
-	_ = kitutil.Unmarshal(resp.Status, &status)
-	return strings.TrimSpace(status)
-}
-
 func responsesTerminalResponse(event *dto.ResponsesStreamResponse) *dto.OpenAIResponsesResponse {
-	if event.Type != responsesEventIncomplete || responseStatusString(event.Response) == "incomplete" {
+	if event.Type != responsesEventIncomplete || (event.Response != nil && event.Response.StatusString() == "incomplete") {
 		return event.Response
 	}
 	var response dto.OpenAIResponsesResponse
 	if event.Response != nil {
 		response = *event.Response
 	}
-	response.Status = []byte(`"incomplete"`)
+	response.MarkIncomplete()
 	return &response
 }
 
@@ -616,9 +623,13 @@ func responsesStreamError(event *dto.ResponsesStreamResponse) error {
 		}
 	}
 	if message == "" {
-		message = event.Type
+		message = event.FailureType()
 	}
 	return fmt.Errorf("responses stream error: %s", message)
+}
+
+func responsesToolCallID(callID, itemID string) string {
+	return cmp.Or(strings.TrimSpace(callID), strings.TrimSpace(itemID))
 }
 
 func isResponsesToolOutputType(outputType string) bool {
@@ -638,14 +649,14 @@ func responseStreamEventItemID(event *dto.ResponsesStreamResponse) string {
 }
 
 func fallbackToolKey(itemID string, callID string, outputIndex *int) string {
+	if id := strings.TrimSpace(itemID); id != "" {
+		return "item:" + id
+	}
+	if id := strings.TrimSpace(callID); id != "" {
+		return "call:" + id
+	}
 	if outputIndex != nil {
 		return fmt.Sprintf("output:%d", *outputIndex)
-	}
-	if strings.TrimSpace(itemID) != "" {
-		return "item:" + strings.TrimSpace(itemID)
-	}
-	if strings.TrimSpace(callID) != "" {
-		return "call:" + strings.TrimSpace(callID)
 	}
 	return ""
 }

@@ -182,19 +182,20 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			accounting.frame = data
 		}
 		if chunk.Usage != nil {
+			service.ObserveChatUsage(info, chunk.Usage, ojson.Get(data, "usage"))
 			accounting.usage = dto.MergeUsageNonZero(accounting.usage, chunk.Usage)
 			if service.ValidUsage(chunk.Usage) && (chunk.IsFinished() || finishReason != "") {
 				accounting.terminal = true
 			}
 		}
 		if streamErr = frame.upstreamError(); streamErr != nil {
+			info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), streamErr.ToOpenAIError().Type, streamErr.StatusCode)
 			sr.Stop(streamErr)
 			return
 		}
-		// Converted Messages streams must not turn this provider extension
-		// into a successful stop, even if the same frame has a final delta.
-		failedFinish := info.RelayFormat == types.RelayFormatClaude && chunk.IsFinished() && *chunk.Choices[0].FinishReason == "error"
-		if failedFinish {
+		failedFinish := observeChatFinish(info, chunk)
+		if failedFinish && info.RelayFormat == types.RelayFormatClaude && chunk.IsFinished() && *chunk.Choices[0].FinishReason == "error" {
+			// Forward any final partial delta, but never a successful stop.
 			chunk.Choices[0].FinishReason = nil
 		}
 		info.ObserveResponseModel(chunk.Model)
@@ -278,6 +279,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				hasOutput = accounting.text.Len() > 0 || hasOpenAIStreamOutput(data)
 			}
 		}
+		info.Generation.HasOutput = info.Generation.HasOutput || hasOutput
 		if failedFinish {
 			streamErr = types.NewOpenAIError(fmt.Errorf("%s", i18n.T(c, i18n.MsgRelayUpstreamStreamInterrupted)), types.ErrorCodeBadResponse, http.StatusBadGateway)
 			sr.Stop(streamErr)
@@ -286,6 +288,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	status := info.StreamStatus
 	status.RequireTerminal()
+	if streamErr == nil && !status.HasErrors() && status.EndReason == relaycommon.StreamEndReasonDone && !status.EndedWithoutEvent() {
+		status.MarkCompleted()
+	}
 	if writeFailed {
 		return nil, streamErr
 	}
@@ -317,13 +322,18 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 	if streamErr != nil && !hasOutput && !chargeEmpty {
-		if info.SendResponseCount > 0 || clientGone {
+		started := info.SendResponseCount > 0
+		if info.RelayFormat == types.RelayFormatClaude {
+			started = info.EnsureClaudeConvertInfo().MessageStarted
+		}
+		if started || clientGone {
 			types.ErrOptionWithSkipRetry()(streamErr)
 		}
 		return nil, streamErr
 	}
 
 	usage, reported := accounting.settle(c, info)
+	service.EstimateForwardedOutput(info, info.Generation.Usage, accounting.text.String)
 	for _, name := range streamFunctionCallNames {
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 	}
@@ -339,7 +349,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var final *dto.ChatCompletionsStreamResponse
 	if info.RelayFormat == types.RelayFormatClaude {
 		if finishReason == "" {
-			finishReason = constant.FinishReasonStop
+			if status.HasErrors() || status.EndReason != relaycommon.StreamEndReasonDone {
+				return usage, nil
+			}
+			if len(info.EnsureClaudeConvertInfo().ToolCalls) > 0 {
+				finishReason = "tool_calls"
+			} else {
+				finishReason = constant.FinishReasonStop
+			}
 		}
 		final = helper.GenerateStopResponse(lastResponse.Id, lastResponse.Created, lastResponse.Model, finishReason)
 		final.Usage = usage
@@ -353,16 +370,45 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	return usage, nil
 }
 
-// observeStreamChoices collects billable function call names and records the
-// finish reason facts used by health sampling from one parsed chunk.
-func observeStreamChoices(info *relaycommon.RelayInfo, streamResponse *dto.ChatCompletionsStreamResponse, seen map[string]struct{}, names *[]string) {
-	for _, choice := range streamResponse.Choices {
-		if choice.FinishReason != nil && *choice.FinishReason != "" {
-			if *choice.FinishReason == constant.FinishReasonContentFilter {
-				info.PerformanceBusinessRejection = true
-			}
+func observeChatFinish(info *relaycommon.RelayInfo, chunk *dto.ChatCompletionsStreamResponse) (failed bool) {
+	for _, choice := range chunk.Choices {
+		if choice.FinishReason == nil || *choice.FinishReason == "" {
+			continue
+		}
+		switch *choice.FinishReason {
+		case "error":
+			failed = true
+			info.StreamStatus.MarkFailed("", "", 0)
+		case constant.FinishReasonContentFilter:
+			info.PerformanceBusinessRejection = true
+			info.StreamStatus.MarkCompleted()
+		default:
 			info.StreamStatus.MarkCompleted()
 		}
+	}
+	return failed
+}
+
+// ObserveChatStreamOutcome reads the original Chat frame before a provider
+// rewrites it. Adaptors with their own token accounting can ignore the frame.
+func ObserveChatStreamOutcome(info *relaycommon.RelayInfo, data string) *chatStreamFrame {
+	var frame chatStreamFrame
+	if err := common.UnmarshalJsonStr(data, &frame); err != nil {
+		info.Generation.HasOutput = info.Generation.HasOutput || hasOpenAIStreamOutput(data)
+		return nil
+	}
+	observeChatFinish(info, &frame.ChatCompletionsStreamResponse)
+	if upstream := frame.upstreamError(); upstream != nil {
+		info.StreamStatus.MarkFailed(string(upstream.GetErrorCode()), upstream.ToOpenAIError().Type, upstream.StatusCode)
+	}
+	info.Generation.HasOutput = info.Generation.HasOutput || service.UsageHasOutputTokens(frame.Usage) || hasOpenAIStreamOutput(data)
+	return &frame
+}
+
+// observeStreamChoices collects billable function call names from a parsed chunk.
+func observeStreamChoices(info *relaycommon.RelayInfo, streamResponse *dto.ChatCompletionsStreamResponse, seen map[string]struct{}, names *[]string) {
+	info.Generation.HasOutput = info.Generation.HasOutput || service.UsageHasOutputTokens(streamResponse.Usage)
+	for _, choice := range streamResponse.Choices {
 		for i, tc := range choice.Delta.ToolCalls {
 			name := strings.TrimSpace(tc.Function.Name)
 			if name == "" {
@@ -401,6 +447,60 @@ func observeStreamChoices(info *relaycommon.RelayInfo, streamResponse *dto.ChatC
 	}
 }
 
+func decodeChatResponse(c *gin.Context, info *relaycommon.RelayInfo, status int, responseBody []byte, response *dto.OpenAITextResponse) *types.NewAPIError {
+	err := common.Unmarshal(responseBody, response)
+	if err != nil {
+		return types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+
+	if oaiError := response.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
+		return types.WithOpenAIError(*oaiError, status)
+	}
+
+	info.ObserveResponseModel(response.Model)
+	// Preserve usage before prompt estimation or protocol conversion can replace it.
+	service.ObserveChatUsage(info, &response.Usage, ojson.GetBytes(responseBody, "usage"))
+	service.EstimateForwardedOutput(info, info.Generation.Usage, func() string {
+		var text strings.Builder
+		for i := range response.Choices {
+			message := &response.Choices[i].Message
+			text.WriteString(message.StringContent())
+			text.WriteString(message.GetReasoningContent())
+		}
+		return text.String()
+	})
+	ObserveChatOutcome(c, info, responseBody, response.Choices, &response.Usage)
+	for _, choice := range response.Choices {
+		for _, tc := range choice.Message.ParseToolCalls() {
+			info.CountBillableToolCallOnce(dto.BuildInCallFunctionCall, tc.Function.Name, tc.ID)
+		}
+	}
+	info.ApplyVendorToolUsage(responseBody)
+	return nil
+}
+
+// ObserveChatOutcome records output and completion before provider-specific
+// usage normalization. It never writes a response or decides whether to retry.
+func ObserveChatOutcome(c *gin.Context, info *relaycommon.RelayInfo, responseBody []byte, choices []dto.OpenAITextResponseChoice, usage *dto.Usage) {
+	info.Generation.JSONUnfinished = true
+	info.Generation.HasOutput = service.UsageHasOutputTokens(usage)
+	for _, choice := range choices {
+		if text, _ := choice.Message.Content.(string); text != "" || choice.Message.GetReasoningContent() != "" {
+			info.Generation.HasOutput = true
+		}
+		if choice.FinishReason != "" && choice.FinishReason != "error" {
+			info.Generation.JSONUnfinished = false
+		}
+		if choice.FinishReason == constant.FinishReasonContentFilter {
+			info.PerformanceBusinessRejection = true
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_finish_reason=content_filter")
+		}
+	}
+	if !info.Generation.HasOutput && len(choices) > 0 {
+		info.Generation.HasOutput = chatHasOutput(responseBody)
+	}
+}
+
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
@@ -426,30 +526,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 	}
 
-	err = common.Unmarshal(responseBody, &simpleResponse)
-	if err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	if apiErr := decodeChatResponse(c, info, resp.StatusCode, responseBody, &simpleResponse); apiErr != nil {
+		return nil, apiErr
 	}
-
-	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
-	}
-
-	info.ObserveResponseModel(simpleResponse.Model)
-	for _, choice := range simpleResponse.Choices {
-		if choice.FinishReason == constant.FinishReasonContentFilter {
-			info.PerformanceBusinessRejection = true
-			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_finish_reason=content_filter")
-			break
-		}
-	}
-
-	for _, choice := range simpleResponse.Choices {
-		for _, tc := range choice.Message.ParseToolCalls() {
-			info.CountBillableToolCall(dto.BuildInCallFunctionCall, tc.Function.Name)
-		}
-	}
-	info.ApplyVendorToolUsage(responseBody)
 
 	forceFormat := false
 	if info.ChannelSetting.ForceFormat {

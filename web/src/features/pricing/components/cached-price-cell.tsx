@@ -21,7 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
-import { DEFAULT_TOKEN_UNIT } from '../constants'
+import { DEFAULT_TOKEN_UNIT, FILTER_ALL } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
 import {
   getDynamicDisplayGroupRatio,
@@ -49,7 +49,10 @@ export function CachedPriceCell(props: {
 
   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
 
-  const model = useMemo(() => withBasePricing(props.model), [props.model])
+  const model = useMemo(
+    () => withBasePricing(props.model, selectedGroup),
+    [props.model, selectedGroup]
+  )
   const currency = useSystemConfigStore((state) => state.config.currency)
   const billingTime = useBillingTime(model.billing_expr)
   const dynamicSummary = useMemo(
@@ -60,6 +63,7 @@ export function CachedPriceCell(props: {
         showRechargePrice,
         priceRate,
         usdExchangeRate,
+        useProviderGroups: !selectedGroup || selectedGroup === FILTER_ALL,
         groupRatioMultiplier: getDynamicDisplayGroupRatio(model, selectedGroup),
       }),
     // Currency is read indirectly by the price formatter.
@@ -86,11 +90,16 @@ export function CachedPriceCell(props: {
     }
 
     const cacheEntries = dynamicSummary.entries.filter(
-      (entry) => entry.field === 'imageCachePrice'
+      (entry) => entry.field === 'imageCachePrice' && entry.unit === 'token'
     )
-    const genericCacheEntry = dynamicSummary.isTimePricing
-      ? dynamicSummary.entries.find((entry) => entry.field === 'cacheReadPrice')
+    const marketplaceCache = dynamicSummary.isTimePricing
+      ? undefined
       : dynamicSummary.marketplaceEntries.find((entry) => entry.key === 'cache')
+    const genericCacheEntry =
+      marketplaceCache ??
+      dynamicSummary.entries.find(
+        (entry) => entry.field === 'cacheReadPrice' && entry.unit === 'token'
+      )
     if (genericCacheEntry) cacheEntries.unshift(genericCacheEntry)
     if (!cacheEntries.length) {
       return <span className='text-muted-foreground/30 text-xs'>—</span>
@@ -105,9 +114,9 @@ export function CachedPriceCell(props: {
           >
             {(cacheEntries.length > 1 || entry.field === 'imageCachePrice') && (
               <span className='text-muted-foreground text-xs'>
-                {entry.field === 'imageCachePrice'
-                  ? t('Image Cache')
-                  : t('Cache Read')}
+                {entry.field === 'cacheReadPrice'
+                  ? t('Cache Read')
+                  : t(entry.shortLabel)}
               </span>
             )}
             <span className='font-mono text-sm tabular-nums'>

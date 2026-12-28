@@ -197,12 +197,13 @@ func TestConsoleSearchDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, db.Create(&channels).Error)
 			t.Run("channels and tags", func(t *testing.T) {
-				rows, err := SearchChannels("uRe_c", "vip", "cYmO", true)
-				require.NoError(t, err)
+				query := ApplyChannelGroupFilter(db.Model(&Channel{}), "vip").Session(&gorm.Session{})
+				var rows []*Channel
+				require.NoError(t, ApplyChannelSearchFilter(query, "uRe_c", "cYmO", false).Omit("key").Find(&rows).Error)
 				require.Len(t, rows, 1)
 				assert.Equal(t, 301, rows[0].Id)
 				assert.Empty(t, rows[0].Key)
-				tags, err := SearchTags("uRe_c", "vip", "cYmO", true)
+				tags, err := GetPaginatedChannelTags(ApplyChannelSearchFilter(query, "uRe_c", "cYmO", true), 0, 10)
 				require.NoError(t, err)
 				require.Len(t, tags, 1)
 				assert.Equal(t, tag, *tags[0])

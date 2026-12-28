@@ -48,7 +48,7 @@ func TestWebShellFollowsLiveSiteSettings(t *testing.T) {
 		assert.Contains(t, page.Body.String(), "<title>"+titleHTML+"</title>")
 		assert.Contains(t, page.Body.String(), `<meta name="title" content="`+titleHTML+`" />`)
 		assert.Regexp(t, `<meta\s+name="description"\s+content="`+regexp.QuoteMeta(descriptionHTML)+`"\s*/>`, page.Body.String())
-		assert.Equal(t, "no-cache", page.Header().Get("Cache-Control"))
+		assert.Equal(t, "no-store", page.Header().Get("Cache-Control"))
 		status := request("/api/status")
 		require.Equal(t, http.StatusOK, status.Code)
 		var payload struct {

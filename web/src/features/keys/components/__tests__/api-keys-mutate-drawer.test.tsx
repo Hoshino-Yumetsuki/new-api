@@ -241,6 +241,29 @@ describe('API keys mutate drawer Auto group integration', () => {
     }
   })
 
+  test('reverts a concrete group back to Follow user group and sends an empty group', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer()
+
+    const groupTrigger = getControlByLabel('Group')
+    selectComboboxOption(groupTrigger, 'Priority access')
+    fireEvent.click(groupTrigger)
+    const search = screen.getByPlaceholderText('Search...')
+    fireEvent.change(search, { target: { value: 'Follow user group' } })
+    const option = screen.getByRole('option', { name: 'Follow user group' })
+    await waitFor(() =>
+      expect(option).toHaveAttribute('aria-selected', 'true')
+    )
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(groupTrigger).toHaveTextContent('Follow user group')
+
+    changeInput(getControlByLabel('Name'), 'inherit')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]?.group).toBe('')
+  })
+
   test('preserves an unsaved custom order and mode after Auto to ordinary to Auto changes', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)

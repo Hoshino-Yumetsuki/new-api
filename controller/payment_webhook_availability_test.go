@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -22,6 +23,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v81/webhook"
+	waffoconfig "github.com/waffo-com/waffo-go/config"
+	"github.com/waffo-com/waffo-go/core"
 )
 
 func confirmPaymentComplianceForTest(t *testing.T) {
@@ -520,4 +524,157 @@ func testUpdateOptionValidatesEpaySignSettings(t *testing.T, kind, dsn string) {
 	assert.Equal(t, operation_setting.EpaySignTypeMD5, returned[signTypeKey])
 	assert.Equal(t, platformPublicKey, returned[publicKeyKey])
 	assert.NotContains(t, returned, privateKeyKey)
+}
+
+func TestWaffoPaymentStatusTransitions(t *testing.T) {
+	db := epayChannelDatabase(t, "sqlite", "")
+	user := model.User{Username: "waffo-test", Quota: 7}
+	require.NoError(t, db.Create(&user).Error)
+	wh := core.NewWebhookHandler(&waffoconfig.WaffoConfig{})
+	for _, tc := range []struct{ initial, terminal, wantStatus string }{
+		{core.OrderStatusPayInProgress, core.OrderStatusPaySuccess, common.TopUpStatusSuccess},
+		{core.OrderStatusAuthorizationRequired, core.OrderStatusOrderClose, common.TopUpStatusFailed},
+	} {
+		t.Run(tc.initial, func(t *testing.T) {
+			order := model.TopUp{UserId: user.Id, TradeNo: tc.initial, Amount: 2, PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending}
+			require.NoError(t, order.Insert())
+			notify := func(status string) string {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+				handleWaffoPayment(c, wh, &core.PaymentNotificationResult{MerchantOrderID: order.TradeNo, OrderStatus: status})
+				return rec.Body.String()
+			}
+			assert.JSONEq(t, `{"message":"success"}`, notify(tc.initial))
+			require.NoError(t, db.First(&order, order.Id).Error)
+			assert.Equal(t, common.TopUpStatusPending, order.Status)
+			require.NoError(t, db.Exec("CREATE TRIGGER fail_waffo_status BEFORE UPDATE OF status ON top_ups BEGIN SELECT RAISE(ABORT, 'status update failed'); END").Error)
+			assert.JSONEq(t, `{"message":"failed"}`, notify(tc.terminal))
+			require.NoError(t, db.Exec("DROP TRIGGER fail_waffo_status").Error)
+			for range 2 {
+				assert.JSONEq(t, `{"message":"success"}`, notify(tc.terminal))
+			}
+			require.NoError(t, db.First(&order, order.Id).Error)
+			assert.Equal(t, tc.wantStatus, order.Status)
+		})
+	}
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, 1_000_007, user.Quota)
+}
+
+func TestStripePaidWebhookRetries(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+	oldDB, oldLog, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldKey, oldSecret, oldPrice := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	oldQuota := common.QuotaPerUnit
+	payment := operation_setting.GetPaymentSetting()
+	oldPayment := *payment
+	t.Cleanup(func() {
+		*payment = oldPayment
+		model.DB, model.LOG_DB, common.RedisEnabled = oldDB, oldLog, oldRedis
+		common.SetDatabaseTypes(oldType, oldLogType)
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = oldKey, oldSecret, oldPrice
+		common.QuotaPerUnit = oldQuota
+		_ = model.PurgeSubscriptionPlanCache()
+	})
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "sk_test_fixture", "whsec_fixture", "price_test"
+	common.QuotaPerUnit = 500000
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}))
+	payment.AffCommissionEnabled = true
+	payment.AffCommissionType = operation_setting.AffCommissionTypePercentage
+	payment.AffCommissionRate = 5
+	inviter := model.User{Username: "stripe-inviter", AffCode: "stripe-invite"}
+	require.NoError(t, db.Create(&inviter).Error)
+	u := model.User{Username: "stripe-test", Quota: 7, InviterId: inviter.Id}
+	require.NoError(t, db.Create(&u).Error)
+	plan := model.SubscriptionPlan{Title: "Test", PriceAmount: 2, Enabled: true, DurationUnit: "day", DurationValue: 1, TotalAmount: 5000}
+	require.NoError(t, db.Create(&plan).Error)
+	_ = model.PurgeSubscriptionPlanCache()
+
+	deliver := func(session, eventType, status string, valid bool) int {
+		checkoutStatus := "complete"
+		if eventType == "checkout.session.expired" {
+			checkoutStatus = "expired"
+		}
+		body, err := common.Marshal(gin.H{"type": eventType, "data": gin.H{"object": gin.H{
+			"id": session, "status": checkoutStatus, "payment_status": status, "customer": "cus_fixture", "amount_total": 200, "currency": "usd",
+		}}})
+		require.NoError(t, err)
+		signature := "invalid"
+		if valid {
+			signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: body, Secret: setting.StripeWebhookSecret})
+			signature = signed.Header
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", bytes.NewReader(body))
+		c.Request.Header.Set("Stripe-Signature", signature)
+		StripeWebhook(c)
+		c.Writer.WriteHeaderNow()
+		return w.Code
+	}
+	const completed = "checkout.session.completed"
+	const asyncPaid = "checkout.session.async_payment_succeeded"
+	topup := model.TopUp{UserId: u.Id, TradeNo: stripeTradeNo("cs_wallet"), Amount: 2, Money: 2, PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}
+	require.NoError(t, topup.Insert())
+	assert.Equal(t, http.StatusBadRequest, deliver("cs_wallet", completed, "paid", false))
+	assert.Equal(t, http.StatusOK, deliver("cs_unrelated", completed, "paid", true))
+	assert.Equal(t, http.StatusOK, deliver("cs_wallet", completed, "unpaid", true))
+	require.NoError(t, db.First(&topup, topup.Id).Error)
+	require.Equal(t, common.TopUpStatusPending, topup.Status)
+	// A broken subscription lookup must not be treated as an absent subscription.
+	require.NoError(t, db.Migrator().RenameTable("subscription_orders", "unavailable_orders"))
+	assert.Equal(t, http.StatusServiceUnavailable, deliver("cs_wallet", completed, "paid", true))
+	require.NoError(t, db.Migrator().RenameTable("unavailable_orders", "subscription_orders"))
+
+	require.NoError(t, db.Exec("CREATE TRIGGER fail_credit BEFORE UPDATE OF quota ON users BEGIN SELECT RAISE(ABORT, 'credit failed'); END").Error)
+	assert.Equal(t, http.StatusServiceUnavailable, deliver("cs_wallet", completed, "paid", true))
+	require.NoError(t, db.First(&topup, topup.Id).Error)
+	require.Equal(t, common.TopUpStatusPending, topup.Status)
+	require.NoError(t, db.First(&u, u.Id).Error)
+	assert.Equal(t, 7, u.Quota)
+	require.NoError(t, db.Exec("DROP TRIGGER fail_credit").Error)
+	assert.Equal(t, http.StatusOK, deliver("cs_wallet", completed, "paid", true))
+	assert.Equal(t, http.StatusOK, deliver("cs_wallet", asyncPaid, "paid", true))
+	require.NoError(t, db.First(&u, u.Id).Error)
+	assert.Equal(t, 1000007, u.Quota)
+	require.NoError(t, db.First(&inviter, inviter.Id).Error)
+	assert.Equal(t, 50000, inviter.AffQuota)
+	assert.Equal(t, 50000, inviter.AffHistoryQuota)
+	var logs int64
+	require.NoError(t, db.Model(&model.Log{}).Where("user_id = ? AND type = ?", u.Id, model.LogTypeTopup).Count(&logs).Error)
+	assert.Equal(t, int64(1), logs)
+
+	sub := model.SubscriptionOrder{UserId: u.Id, PlanId: plan.Id, TradeNo: stripeTradeNo("cs_plan"), Money: 2, PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}
+	require.NoError(t, sub.Insert())
+	require.NoError(t, db.Exec("CREATE TRIGGER fail_plan BEFORE INSERT ON user_subscriptions BEGIN SELECT RAISE(ABORT, 'activation failed'); END").Error)
+	assert.Equal(t, http.StatusServiceUnavailable, deliver("cs_plan", asyncPaid, "paid", true))
+	require.NoError(t, db.First(&sub, sub.Id).Error)
+	assert.Equal(t, common.TopUpStatusPending, sub.Status)
+	require.NoError(t, db.Exec("DROP TRIGGER fail_plan").Error)
+	for range 2 {
+		assert.Equal(t, http.StatusOK, deliver("cs_plan", asyncPaid, "paid", true))
+	}
+	var count int64
+	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ? AND plan_id = ?", u.Id, plan.Id).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+
+	for _, tc := range []struct{ event, target string }{
+		{"checkout.session.async_payment_failed", common.TopUpStatusFailed},
+		{"checkout.session.expired", common.TopUpStatusExpired},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			order := model.TopUp{UserId: u.Id, TradeNo: stripeTradeNo(tc.event), PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending}
+			require.NoError(t, order.Insert())
+			require.NoError(t, db.Exec("CREATE TRIGGER fail_status BEFORE UPDATE OF status ON top_ups BEGIN SELECT RAISE(ABORT, 'status update failed'); END").Error)
+			assert.Equal(t, http.StatusServiceUnavailable, deliver(tc.event, tc.event, "unpaid", true))
+			require.NoError(t, db.Exec("DROP TRIGGER fail_status").Error)
+			assert.Equal(t, http.StatusOK, deliver(tc.event, tc.event, "unpaid", true))
+			require.NoError(t, db.First(&order, order.Id).Error)
+			assert.Equal(t, tc.target, order.Status)
+			assert.Equal(t, http.StatusOK, deliver(tc.event, tc.event, "unpaid", true))
+		})
+	}
 }

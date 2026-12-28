@@ -1298,6 +1298,7 @@ test('quick options and detailed settings share changes across tabs and save the
   editingChannel.settings = JSON.stringify({
     upstream_model_update_check_enabled: true,
     upstream_model_update_auto_sync_enabled: true,
+    chat_cache_control: false,
   })
   editingChannel.auto_ban = 0
   const put = vi
@@ -1384,6 +1385,7 @@ test('quick options and detailed settings share changes across tabs and save the
   expect(JSON.parse(payload.settings)).toMatchObject({
     upstream_model_update_check_enabled: true,
     upstream_model_update_auto_sync_enabled: true,
+    chat_cache_control: false,
   })
 })
 

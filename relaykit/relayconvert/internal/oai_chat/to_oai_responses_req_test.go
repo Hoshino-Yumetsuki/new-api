@@ -29,7 +29,7 @@ func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing
 		},
 	}
 
-	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), req)
+	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, req)
 	require.NoError(t, err)
 
 	assert.Equal(t, "gpt-test", got.Model)
@@ -57,7 +57,7 @@ func TestChatCompletionsRequestToResponsesRequestImageDetail(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &dto.GeneralOpenAIRequest{
 				Model: "gpt-test",
 				Messages: []dto.Message{{Role: "user", Content: []any{
 					map[string]any{"type": "image_url", "image_url": tt.imageURL},
@@ -74,7 +74,7 @@ func TestChatCompletionsRequestToResponsesRequestImageDetail(t *testing.T) {
 func TestChatCompletionsRequestToResponsesRequestPreservesPromptCacheKey(t *testing.T) {
 	t.Run("present", func(t *testing.T) {
 		key := "session-\"quoted\"\\path\n世界"
-		got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+		got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &dto.GeneralOpenAIRequest{
 			Model:          "gpt-test",
 			Messages:       []dto.Message{{Role: "user", Content: "hello"}},
 			PromptCacheKey: key,
@@ -91,7 +91,7 @@ func TestChatCompletionsRequestToResponsesRequestPreservesPromptCacheKey(t *test
 	})
 
 	t.Run("absent", func(t *testing.T) {
-		got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+		got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &dto.GeneralOpenAIRequest{
 			Model:    "gpt-test",
 			Messages: []dto.Message{{Role: "user", Content: "hello"}},
 		})
@@ -101,6 +101,102 @@ func TestChatCompletionsRequestToResponsesRequestPreservesPromptCacheKey(t *test
 		require.NoError(t, err)
 		assert.False(t, ojson.GetBytes(encoded, "prompt_cache_key").Exists())
 	})
+}
+
+func TestChatCompletionsRequestToResponsesRequestCacheControls(t *testing.T) {
+	for _, tc := range []struct {
+		name, options, retention, wantOptions, wantError string
+	}{
+		{name: "shared options", options: `{"mode":"implicit","ttl":"30m"}`, wantOptions: `{"mode":"implicit","ttl":"30m"}`},
+		{name: "legacy retention stays independent", retention: `"24h"`},
+		{name: "absent"},
+		{name: "null", options: `null`},
+		{name: "empty", options: `{}`},
+		{name: "explicit without breakpoints", options: `{"mode":"explicit"}`, wantOptions: `{"mode":"explicit"}`},
+		{name: "long TTL accepted by Responses", options: `{"ttl":"12h"}`, wantOptions: `{"ttl":"12h"}`},
+		{name: "diagnostics supported by Responses", options: `{"comparison_response_id":"resp_1","prewarm":false}`, wantOptions: `{"comparison_response_id":"resp_1"}`},
+		{name: "invalid lifetime", options: `{"ttl":"24h"}`, wantError: "prompt_cache_options.ttl"},
+		{name: "numeric lifetime", options: `{"ttl":60}`, wantError: "prompt_cache_options.ttl"},
+		{name: "Responses-only prewarm", options: `{"prewarm":true}`, wantError: "prompt_cache_options.prewarm"},
+		{name: "malformed mode", options: `{"mode":true}`, wantError: "prompt_cache_options.mode"},
+		{name: "unknown option", options: `{"extra":true}`, wantError: "unsupported field \"extra\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := &dto.GeneralOpenAIRequest{
+				Model:                "gpt-test",
+				Messages:             []dto.Message{{Role: "user", Content: "stable prompt"}},
+				PromptCacheOptions:   json.RawMessage(tc.options),
+				PromptCacheRetention: json.RawMessage(tc.retention),
+			}
+			converted, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, request)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				assert.Nil(t, converted)
+				return
+			}
+			require.NoError(t, err)
+			encoded, err := kitutil.Marshal(converted)
+			require.NoError(t, err)
+			for name, expected := range map[string]string{"prompt_cache_options": tc.wantOptions, "prompt_cache_retention": tc.retention} {
+				if expected == "" {
+					assert.False(t, ojson.GetBytes(encoded, name).Exists(), name)
+				} else {
+					assert.JSONEq(t, expected, ojson.GetBytes(encoded, name).Raw, name)
+				}
+			}
+		})
+	}
+}
+
+func TestChatCompletionsRequestToResponsesRequestCacheBreakpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name, request, wantPath string
+	}{
+		{
+			name:     "cannot drop malformed marked content",
+			request:  `{"messages":[{"role":"user","content":[{"type":"other","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"rest"}]}]}`,
+			wantPath: "messages[0].content with prompt_cache_breakpoint",
+		},
+		{
+			name:     "implicit mode by omission",
+			request:  `{"messages":[{"role":"user","content":[{"type":"text","text":"prefix","prompt_cache_breakpoint":{}}]}]}`,
+			wantPath: "messages[0].content[0].prompt_cache_breakpoint",
+		},
+		{
+			name:     "assistant breakpoint must still be valid",
+			request:  `{"messages":[{"role":"assistant","content":[{"type":"text","text":"prefix","prompt_cache_breakpoint":{"mode":"invalid"}}]}]}`,
+			wantPath: "messages[0].content[0].prompt_cache_breakpoint",
+		},
+		{
+			name:     "explicit mode with a tool message",
+			request:  `{"prompt_cache_options":{"mode":"explicit"},"messages":[{"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"prefix","prompt_cache_breakpoint":{"ttl":"30m"}}]}]}`,
+			wantPath: "messages[0].content[0].prompt_cache_breakpoint",
+		},
+		{
+			name:    "text and function parameter names",
+			request: `{"messages":[{"role":"user","content":[{"type":"text","text":"{\"prompt_cache_breakpoint\":{}}"}]}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"prompt_cache_breakpoint":{"type":"string"}}}}}]}`,
+		},
+		{
+			name:     "prediction content array",
+			request:  `{"messages":[{"role":"user","content":"hello"}],"prediction":{"type":"content","content":[{"type":"text","text":"prefix","prompt_cache_breakpoint":{}}]}}`,
+			wantPath: "prediction.content[0].prompt_cache_breakpoint",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req dto.GeneralOpenAIRequest
+			require.NoError(t, kitutil.Unmarshal([]byte(tc.request), &req))
+			req.Model = "gpt-test"
+			converted, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &req)
+			if tc.wantPath != "" {
+				require.ErrorContains(t, err, tc.wantPath)
+				assert.Nil(t, converted)
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, string(converted.Input), "prompt_cache_breakpoint")
+			assert.Contains(t, string(converted.Tools), "prompt_cache_breakpoint")
+		})
+	}
 }
 
 func TestChatCompletionsRequestToResponsesRequestPreservesQwenThinkingBudget(t *testing.T) {
@@ -124,7 +220,7 @@ func TestChatCompletionsRequestToResponsesRequestPreservesQwenThinkingBudget(t *
 				},
 			}
 
-			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), req)
+			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, req)
 			require.NoError(t, err)
 			assert.Equal(t, tt.budget, got.ThinkingBudget)
 
@@ -140,7 +236,7 @@ func TestChatCompletionsRequestToResponsesRequestPreservesQwenThinkingBudget(t *
 }
 
 func TestChatCompletionsRequestToResponsesRequestRejectsMultipleChoices(t *testing.T) {
-	_, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+	_, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &dto.GeneralOpenAIRequest{
 		Model: "gpt-test",
 		N:     lo.ToPtr(2),
 	})
@@ -179,7 +275,7 @@ func TestChatCompletionsRequestToResponsesRequestPreservesPenalties(t *testing.T
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &dto.GeneralOpenAIRequest{
+			got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &dto.GeneralOpenAIRequest{
 				Model:            "gpt-test",
 				Messages:         []dto.Message{{Role: "user", Content: "hello"}},
 				FrequencyPenalty: tt.frequency,
@@ -212,7 +308,7 @@ func TestChatCompletionsRequestToResponsesRequestKeepsToolHistory(t *testing.T) 
 		]
 	}`), &req))
 
-	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &req)
 	require.NoError(t, err)
 	assert.JSONEq(t, `"starting rules"`, string(got.Instructions))
 	assert.JSONEq(t, `[
@@ -234,12 +330,12 @@ func TestChatCompletionsRequestToResponsesRequestPreservesCompatibleControls(t *
 		"stream":true,"stream_options":{"include_usage":true,"include_obfuscation":true},
 		"temperature":0,"top_p":0,"max_completion_tokens":128,"max_tokens":64,"store":false,
 		"service_tier":"flex","safety_identifier":"client-tag",
-		"prompt_cache_options":{"ttl":60},"prompt_cache_retention":"24h",
+		"prompt_cache_options":{"ttl":"30m"},"prompt_cache_retention":"24h",
 		"verbosity":"low","response_format":{"type":"json_schema","json_schema":{
 			"name":"answer","strict":false,"schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}}
 		}}
 	}`), &req))
-	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	got, err := ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &req)
 	require.NoError(t, err)
 	wire, err := kitutil.Marshal(got)
 	require.NoError(t, err)
@@ -253,19 +349,19 @@ func TestChatCompletionsRequestToResponsesRequestPreservesCompatibleControls(t *
 	assert.Equal(t, "flex", ojson.GetBytes(wire, "service_tier").String())
 	assert.Equal(t, "client-tag", ojson.GetBytes(wire, "safety_identifier").String())
 	assert.Equal(t, "24h", ojson.GetBytes(wire, "prompt_cache_retention").String())
-	assert.JSONEq(t, `{"ttl":60}`, ojson.GetBytes(wire, "prompt_cache_options").Raw)
+	assert.JSONEq(t, `{"ttl":"30m"}`, ojson.GetBytes(wire, "prompt_cache_options").Raw)
 	assert.JSONEq(t, `{"verbosity":"low","format":{"type":"json_schema","name":"answer","strict":false,"schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"string"}}}}}`, string(got.Text))
 	assert.Equal(t, `{"z":{"type":"string"},"a":{"type":"string"}}`, ojson.GetBytes(wire, "text.format.schema.properties").Raw)
 
 	req.StreamOptions.IncludeObfuscation = lo.ToPtr(false)
-	got, err = ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	got, err = ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &req)
 	require.NoError(t, err)
 	wire, err = kitutil.Marshal(got)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"include_obfuscation":false}`, ojson.GetBytes(wire, "stream_options").Raw)
 
 	req.StreamOptions.IncludeObfuscation = nil
-	got, err = ChatCompletionsRequestToResponsesRequest(context.Background(), &req)
+	got, err = ChatCompletionsRequestToResponsesRequest(context.Background(), nil, &req)
 	require.NoError(t, err)
 	assert.Nil(t, got.StreamOptions, "include_usage alone must not produce upstream stream_options")
 }

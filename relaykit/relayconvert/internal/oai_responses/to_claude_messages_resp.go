@@ -50,10 +50,7 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 			}
 		case responsesOutputTypeFunctionCall, responsesOutputTypeCustomToolCall:
 			sawToolCall = true
-			callID := strings.TrimSpace(output.CallId)
-			if callID == "" {
-				callID = strings.TrimSpace(output.ID)
-			}
+			callID := responsesToolCallID(output.CallId, output.ID)
 			var input any
 			if output.Type == responsesOutputTypeCustomToolCall {
 				input = map[string]any{convmeta.CustomToolInputArgument: output.InputString()}

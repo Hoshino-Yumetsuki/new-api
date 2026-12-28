@@ -58,7 +58,7 @@ func SetWebRouter(router *gin.Engine, assets WebAssets, pluginDispatcher gin.Han
 				return
 			}
 			isHome := c.Request.URL.Path == "/" || c.Request.URL.Path == "/index.html"
-			c.Header("Cache-Control", "no-cache")
+			c.Header("Cache-Control", "no-store")
 			if !isHome {
 				c.Data(http.StatusOK, "text/html; charset=utf-8", assets.IndexPage)
 				return

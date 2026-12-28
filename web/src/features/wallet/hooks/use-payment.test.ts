@@ -69,12 +69,16 @@ describe('Epay checkout responses', () => {
   }
 
   function mockPaymentResponse(response: Record<string, unknown>) {
-    vi.spyOn(api, 'post').mockResolvedValue({ data: response } as never)
+    return vi.spyOn(api, 'post').mockResolvedValue({ data: response })
   }
 
   test('navigates directly for a successful redirect response', async () => {
     const url = 'https://pay.example/qr'
-    mockPaymentResponse({ message: 'success', url, redirect: true })
+    const post = mockPaymentResponse({
+      message: 'success',
+      url,
+      redirect: true,
+    })
     const { result } = renderHook(() => usePayment())
     const location = stubNavigation()
     const submitForm = vi
@@ -87,6 +91,11 @@ describe('Epay checkout responses', () => {
     })
 
     expect(processed).toBe(true)
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/pay',
+      { amount: 20, payment_method: 'epay.alipay' },
+      expect.anything()
+    )
     expect(location.href).toBe(url)
     expect(submitForm).not.toHaveBeenCalled()
   })
@@ -140,4 +149,56 @@ describe('Epay checkout responses', () => {
     expect(location.href).toBe('https://app.test/wallet')
     expect(submitForm).not.toHaveBeenCalled()
   })
+})
+
+test.each(['success', 'failure'])(
+  'ignores a late %s after a newer channel quote',
+  async (outcome) => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    vi.spyOn(api, 'post')
+      .mockImplementationOnce(async () => {
+        await pending
+        if (outcome === 'failure') throw new Error('earlier request failed')
+        return { data: { success: true, data: '12.00' } }
+      })
+      .mockResolvedValueOnce({ data: { success: true, data: '1.50' } })
+    const { result } = renderHook(usePayment)
+    let first!: Promise<number>
+    await act(async () => {
+      first = result.current.calculatePaymentAmount(
+        2500000,
+        PAYMENT_TYPES.ALIPAY
+      )
+      await result.current.calculatePaymentAmount(
+        750000,
+        PAYMENT_TYPES.WAFFO_PANCAKE
+      )
+    })
+    expect(result.current.amount).toBe(1.5)
+    await act(async () => {
+      release()
+      await first
+    })
+    expect(result.current.amount).toBe(1.5)
+    expect(result.current.calculating).toBe(false)
+  }
+)
+
+test('clears the preview without requesting a quote below all channel minimums', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValueOnce({
+    data: { success: true, data: '1.50' },
+  })
+  const { result } = renderHook(usePayment)
+  await act(async () => {
+    await result.current.calculatePaymentAmount(750000, PAYMENT_TYPES.ALIPAY)
+  })
+  expect(result.current.amount).toBe(1.5)
+  await act(async () => {
+    await result.current.calculatePaymentAmount(1, undefined)
+  })
+  expect(result.current.amount).toBe(0)
+  expect(post).toHaveBeenCalledTimes(1)
 })

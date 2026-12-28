@@ -252,6 +252,11 @@ func TestEpayChannelsDatabaseMatrix(t *testing.T) {
 							assert.Equal(t, purchase.legacyType, stored.PaymentMethod)
 							assert.Equal(t, model.PaymentProviderEpayChannel, stored.PaymentProvider)
 							assert.Equal(t, common.TopUpStatusSuccess, stored.Status)
+							if !subscription {
+								require.NotNil(t, stored.CreditQuota)
+								assert.Equal(t, 1_000_000, *stored.CreditQuota)
+								assert.Equal(t, 2.67, stored.Money)
+							}
 							if subscription {
 								order := model.GetSubscriptionOrderByTradeNo(tradeNo)
 								require.NotNil(t, order)

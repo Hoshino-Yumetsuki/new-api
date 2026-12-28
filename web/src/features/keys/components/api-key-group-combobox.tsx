@@ -164,7 +164,7 @@ export function ApiKeyGroupCombobox({
                 return (
                   <CommandItem
                     key={option.value}
-                    value={option.value}
+                    value={`group:${option.value}`}
                     data-auto-group-effect={isAutoOption ? 'option' : undefined}
                     onSelect={() => handleSelect(option.value)}
                     className={cn(

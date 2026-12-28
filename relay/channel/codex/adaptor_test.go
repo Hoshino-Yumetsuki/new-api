@@ -66,8 +66,9 @@ func TestConvertOpenAIResponsesRequestDropsUnsupportedFields(t *testing.T) {
 	assert.Nil(t, request.FrequencyPenalty)
 	assert.Nil(t, request.PresencePenalty)
 	assert.Nil(t, request.Metadata)
-	assert.Nil(t, request.PromptCacheRetention)
-	assert.Nil(t, request.PromptCacheOptions)
+	// Cache policy depends on the final destination and must still see prewarm.
+	assert.JSONEq(t, `"24h"`, string(request.PromptCacheRetention))
+	assert.JSONEq(t, `{"foo":true}`, string(request.PromptCacheOptions))
 	assert.JSONEq(t, `"cache-route"`, string(request.PromptCacheKey))
 	assert.Nil(t, request.SafetyIdentifier)
 	assert.Nil(t, request.TopLogProbs)

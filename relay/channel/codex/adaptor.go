@@ -115,8 +115,6 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	request.FrequencyPenalty = nil
 	request.PresencePenalty = nil
 	request.Metadata = nil
-	request.PromptCacheRetention = nil
-	request.PromptCacheOptions = nil
 	request.SafetyIdentifier = nil
 	request.TopLogProbs = nil
 	return request, nil

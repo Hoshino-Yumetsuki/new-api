@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -28,14 +29,9 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	var chatResp dto.OpenAITextResponse
-	if err := common.Unmarshal(body, &chatResp); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	if apiErr := decodeChatResponse(c, info, resp.StatusCode, body, &chatResp); apiErr != nil {
+		return nil, apiErr
 	}
-	if oaiError := chatResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
-	}
-
-	info.ObserveResponseModel(chatResp.Model)
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		chatResp.Id = responseID
 	}
@@ -107,6 +103,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if !handled {
 			return false
 		}
+		info.StreamStatus.MarkFailed("", "", 0)
 		for _, result := range failureResults {
 			event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
 			if !ok {
@@ -120,30 +117,16 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 
+	seen := make(map[string]struct{})
+	var names []string
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			stopStream(sr, streamErr)
 			return
 		}
 
-		var errorResp dto.OpenAITextResponse
-		if err := common.UnmarshalJsonStr(data, &errorResp); err == nil {
-			if oaiError := errorResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-				if failResponsesStream(fmt.Errorf("%s", oaiError.Message)) {
-					// The client got response.failed, so the request is never
-					// retried; the recorded error keeps the stream failed.
-					upstreamFailure = types.WithOpenAIError(*oaiError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
-					sr.Stop(upstreamFailure)
-					return
-				}
-				streamErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
-				stopStream(sr, streamErr)
-				return
-			}
-		}
-
-		var chunk dto.ChatCompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
+		var frame chatStreamFrame
+		if err := common.UnmarshalJsonStr(data, &frame); err != nil {
 			logger.LogError(c, common.LogText("failed to unmarshal chat stream response: %s", err.Error()))
 			if failResponsesStream(err) {
 				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
@@ -155,8 +138,29 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		chunk := &frame.ChatCompletionsStreamResponse
 		info.ObserveResponseModel(chunk.Model)
-		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
+		if chunk.Usage != nil {
+			service.ObserveChatUsage(info, chunk.Usage, ojson.Get(data, "usage"))
+		}
+		observeStreamChoices(info, chunk, seen, &names)
+		info.Generation.HasOutput = info.Generation.HasOutput || hasOpenAIStreamOutput(data)
+		failedFinish := observeChatFinish(info, chunk)
+		if apiErr := frame.upstreamError(); apiErr != nil || failedFinish {
+			if apiErr == nil {
+				apiErr = types.NewOpenAIError(fmt.Errorf("upstream Chat stream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
+			info.StreamStatus.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
+			if failResponsesStream(apiErr) {
+				upstreamFailure = apiErr
+				types.ErrOptionWithSkipRetry()(upstreamFailure)
+			} else {
+				streamErr = apiErr
+			}
+			sr.Stop(apiErr)
+			return
+		}
+		results, err := service.ConvertStreamResponseChunk(c, info, state, chunk)
 		if err != nil {
 			if failResponsesStream(err) {
 				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
@@ -180,11 +184,19 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			}
 		}
 	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
+	info.StreamStatus.RequireTerminal()
+	status := info.StreamStatus.OutcomeSnapshot()
+	if status.EndReason == relaycommon.StreamEndReasonDone && !status.HasErrors && !info.StreamStatus.EndedWithoutEvent() {
+		info.StreamStatus.MarkCompleted()
+	}
 
 	if streamErr != nil {
 		return nil, streamErr
 	}
 
+	for _, name := range names {
+		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+	}
 	usage := state.Usage()
 	noUpstreamUsage := usage == nil || usage.TotalTokens == 0
 	if upstreamFailure != nil && noUpstreamUsage && state.UsageText() == "" {
@@ -195,9 +207,21 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if noUpstreamUsage {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
+	} else {
+		service.EstimateForwardedOutput(info, info.Generation.Usage, state.UsageText)
 	}
-	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+	if status.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
+	}
+	if upstreamFailure != nil {
+		return usage, nil
+	}
+	if info.StreamStatus.FailedOrInterrupted() && !info.StreamStatus.EndedWithoutEvent() {
+		failure := types.NewOpenAIError(fmt.Errorf("upstream Chat stream ended before completion"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+		if failResponsesStream(failure) {
+			return usage, streamErr
+		}
+		return nil, failure
 	}
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)

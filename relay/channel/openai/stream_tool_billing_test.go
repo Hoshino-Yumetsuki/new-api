@@ -32,13 +32,11 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 	assert.Equal(t, []string{"get_weather", "get_time"}, names)
 	assert.Empty(t, info.StreamStatus.ResponseOutcome(), "tool call deltas carry no finish reason")
 
-	finish := &dto.ChatCompletionsStreamResponse{Choices: []dto.ChatCompletionsStreamResponseChoice{{FinishReason: common.GetPointer("tool_calls")}}}
-	observeStreamChoices(info, finish, seen, &names)
+	ObserveChatStreamOutcome(info, `{"choices":[{"finish_reason":"tool_calls"}]}`)
 	assert.Equal(t, "completed", info.StreamStatus.ResponseOutcome())
 	assert.False(t, info.PerformanceBusinessRejection)
 
 	filtered := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
-	finish.Choices[0].FinishReason = common.GetPointer("content_filter")
-	observeStreamChoices(filtered, finish, map[string]struct{}{}, &names)
+	ObserveChatStreamOutcome(filtered, `{"choices":[{"finish_reason":"content_filter"}]}`)
 	assert.True(t, filtered.PerformanceBusinessRejection)
 }

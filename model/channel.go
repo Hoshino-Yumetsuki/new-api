@@ -447,8 +447,8 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 	return channels, err
 }
 
-func channelSearchQuery(keyword, group, model string) *gorm.DB {
-	query := ApplyChannelGroupFilter(DB.Model(&Channel{}).Omit("key"), group)
+func ApplyChannelSearchFilter(query *gorm.DB, keyword, model string, tagMode bool) *gorm.DB {
+	matches := query.Session(&gorm.Session{})
 	if keyword = strings.TrimSpace(keyword); keyword != "" {
 		pattern := searchContainsPattern(keyword)
 		// The secret can identify a channel only when supplied in full.
@@ -458,22 +458,16 @@ func channelSearchQuery(keyword, group, model string) *gorm.DB {
 			condition += " OR id = ?"
 			args = append(args, id)
 		}
-		query = query.Where("("+condition+")", args...)
+		matches = matches.Where("("+condition+")", args...)
 	}
 	if model = strings.TrimSpace(model); model != "" {
-		query = query.Where(searchLikeCondition("models"), searchContainsPattern(model))
+		matches = matches.Where(searchLikeCondition("models"), searchContainsPattern(model))
 	}
-	return query
-}
-
-func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
-	var channels []*Channel
-	order := resolveChannelSortOptions(idSort, sortOptions)
-	err := order.Apply(channelSearchQuery(keyword, group, model)).Find(&channels).Error
-	if err != nil {
-		return nil, err
+	if !tagMode {
+		return matches
 	}
-	return channels, nil
+	// A keyword or model match selects the tag, including its other channels in this group.
+	return query.Where("tag IN (?)", matches.Select("tag").Where("tag != ''"))
 }
 
 // GetChannelById loads a channel directly from the database, bypassing the
@@ -1079,14 +1073,13 @@ func UpdateChannelUsedQuota(id int, quota int) {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
 		return
 	}
-	updateChannelUsedQuota(id, quota)
-}
-
-func updateChannelUsedQuota(id int, quota int) {
-	err := DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
-	if err != nil {
+	if err := updateChannelUsedQuota(DB, id, quota); err != nil {
 		common.SysLog(common.LogText("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
 	}
+}
+
+func updateChannelUsedQuota(db *gorm.DB, id, quota int) error {
+	return db.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {
@@ -1116,29 +1109,6 @@ func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, 
 		Limit(limit).
 		Find(&tags).Error
 	return tags, err
-}
-
-func SearchTags(keyword string, group string, model string, idSort bool) ([]*string, error) {
-	var tags []*string
-	order := "priority desc"
-	if idSort {
-		order = "id desc"
-	}
-
-	subQuery := channelSearchQuery(keyword, group, model).
-		Select("tag").
-		Where("tag != ''").
-		Order(order)
-
-	err := DB.Table("(?) as sub", subQuery).
-		Select("DISTINCT tag").
-		Find(&tags).Error
-
-	if err != nil {
-		return nil, err
-	}
-
-	return tags, nil
 }
 
 func (channel *Channel) ValidateSettings() error {

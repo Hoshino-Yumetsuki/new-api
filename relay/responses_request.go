@@ -127,7 +127,8 @@ func prepareResponsesBody(c *gin.Context, info *relaycommon.RelayInfo, adaptor r
 			return nil, nil, newConvertRequestFailedError(c, info, err)
 		}
 	}
-	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+	jsonData, apiErr := finalizeTextRequest(c, info, adaptor, jsonData)
+	if apiErr != nil {
 		return nil, nil, apiErr
 	}
 	logger.LogDebug(c, "requestBody: %s", jsonData)
