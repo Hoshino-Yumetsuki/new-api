@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"slices"
@@ -198,7 +199,7 @@ func buildOpenAIModel(modelName string, ownerByModel map[string]string) dto.Open
 }
 
 // codexModel is the ModelInfo wire format consumed by Codex's /models endpoint.
-// Capabilities are populated from models.dev; undocumented fields stay disabled.
+// Capabilities come from models.dev, with Responses-specific overrides.
 type codexModel struct {
 	Slug                              string                `json:"slug"`
 	DisplayName                       string                `json:"display_name"`
@@ -223,6 +224,39 @@ type codexModel struct {
 type codexReasoningLevel struct {
 	Effort      string `json:"effort"`
 	Description string `json:"description"`
+}
+
+func (m *codexModel) setReasoningLevels(capability *modelsDevCapabilities) {
+	responses := capability.API.Responses.Capabilities.Reasoning
+	reasoning := cmp.Or(responses, capability.Capabilities.Reasoning)
+	if reasoning == nil || !reasoning.Supported {
+		return
+	}
+	// Codex advertises "persistent" but sends "disabled" on the Responses API.
+	// https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models/reasoning_effort.rs
+	persistent := false
+	for _, effort := range reasoning.Effort {
+		switch effort {
+		case "", "default":
+			continue
+		case "persistent", "disabled":
+			if effort == "persistent" || responses != nil {
+				persistent = true
+			}
+			continue
+		}
+		m.SupportedReasoningLevels = append(m.SupportedReasoningLevels, codexReasoningLevel{
+			Effort: effort, Description: "Reasoning effort: " + effort,
+		})
+		if m.DefaultReasoningLevel == "" || effort == "medium" {
+			m.DefaultReasoningLevel = effort
+		}
+	}
+	if persistent {
+		m.SupportedReasoningLevels = append(m.SupportedReasoningLevels, codexReasoningLevel{
+			Effort: "persistent", Description: "Keep working toward the goal across multiple attempts",
+		})
+	}
 }
 
 type codexTruncationPolicy struct {
@@ -325,7 +359,7 @@ func ListModels(c *gin.Context, modelType int) {
 	slices.SortFunc(userModelNames, collate.New(language.Und).CompareString)
 
 	if modelType == constant.ChannelTypeCodex {
-		var capabilities map[string]modelsDevCapabilities
+		var capabilities map[string]*modelsDevCapabilities
 		if len(userModelNames) > 0 {
 			capabilities, err = getModelsDevCapabilities(c.Request.Context())
 			if err != nil {
@@ -364,34 +398,13 @@ func ListModels(c *gin.Context, modelType int) {
 						entry.ContextWindow = min(entry.ContextWindow, capability.Limit.Context)
 					}
 				}
-				if !capability.ToolCall {
+				if !capability.Capabilities.Tools.Supported {
 					entry.ShellType = "disabled"
 				}
-				entry.InputModalities = make([]string, 0, len(capability.Modalities.Input))
-				for _, modality := range capability.Modalities.Input {
-					switch modality {
-					case "text", "image", "audio":
-						entry.InputModalities = append(entry.InputModalities, modality)
-					}
+				if capability.Modalities.Input != nil {
+					entry.InputModalities = capability.Modalities.Input
 				}
-				if capability.Reasoning {
-					for _, option := range capability.ReasoningOptions {
-						if option.Type != "effort" {
-							continue
-						}
-						for _, effort := range option.Values {
-							if effort == "" || effort == "default" {
-								continue
-							}
-							entry.SupportedReasoningLevels = append(entry.SupportedReasoningLevels, codexReasoningLevel{
-								Effort: effort, Description: "Reasoning effort: " + effort,
-							})
-							if entry.DefaultReasoningLevel == "" || effort == "medium" {
-								entry.DefaultReasoningLevel = effort
-							}
-						}
-					}
-				}
+				entry.setReasoningLevels(capability)
 			}
 			models = append(models, entry)
 		}

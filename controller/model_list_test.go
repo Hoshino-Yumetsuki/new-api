@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -758,6 +759,97 @@ func (transport modelCapabilitiesTransport) RoundTrip(request *http.Request) (*h
 	return transport(request)
 }
 
+func TestListModelsCodexRefreshesCapabilities(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := getHTTPClient()
+		originalTransport, originalCatalog := client.Transport, modelsDevCatalog
+		modelsDevCatalog = &modelsDevCapabilityCache{}
+		defer func() {
+			if timer := modelsDevCatalog.timer; timer != nil {
+				timer.Stop()
+			}
+			client.Transport, modelsDevCatalog = originalTransport, originalCatalog
+		}()
+
+		var tags []string
+		release := make(chan struct{})
+		client.Transport = modelCapabilitiesTransport(func(req *http.Request) (*http.Response, error) {
+			tags = append(tags, req.Header.Get("If-None-Match"))
+			w := httptest.NewRecorder()
+			switch len(tags) {
+			case 1:
+				w.Header().Set("ETag", `"v1"`)
+				_, _ = w.WriteString(`{
+					"lab":{"models":{"future":{"name":"First","capabilities":{"reasoning":{"supported":true,"effort":["low"]}}}}},
+					"azure":{"models":{"deployment":{"name":"Azure model","capabilities":{}}}},
+					"google-vertex":{"models":{"claude":{"canonical_id":"anthropic/claude","name":"Vertex model","capabilities":{}}}},
+					"amazon-bedrock":{"models":{"us.amazon.nova":{"name":"Bedrock model","capabilities":{}}}}
+				}`)
+			case 2:
+				w.WriteHeader(http.StatusNotModified)
+			case 3:
+				select {
+				case <-release:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+				w.Header().Set("ETag", `"broken"`)
+				_, _ = w.WriteString(`{"broken":`)
+			case 4:
+				w.Header().Set("ETag", `"v2"`)
+				_, _ = w.WriteString(`{"lab":{"models":{"future":{"name":"Second","capabilities":{"reasoning":{"supported":true,"effort":["low"]}},"api":{"responses":{"capabilities":{"reasoning":{"supported":true,"effort":["medium","disabled"]}}}}}}}}`)
+			default:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			return w.Result(), nil
+		})
+
+		first, err := getModelsDevCapabilities(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, "First", first["future"].Name)
+		for slug, name := range map[string]string{
+			"azure-cognitive-services/deployment": "Azure model",
+			"google-vertex-anthropic/claude":      "Vertex model",
+			"amazon-bedrock/amazon.nova":          "Bedrock model",
+			"amazon.nova":                         "Bedrock model",
+		} {
+			require.Contains(t, first, slug)
+			assert.Equal(t, name, first[slug].Name)
+		}
+		time.Sleep(modelsDevRefreshInterval)
+		synctest.Wait()
+		require.Equal(t, []string{"", `"v1"`}, tags, "the catalog revalidates without a model request")
+		time.Sleep(modelsDevRefreshInterval)
+		synctest.Wait()
+		during, err := getModelsDevCapabilities(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "First", during["future"].Name, "reads do not wait for an in-flight refresh")
+		close(release)
+		synctest.Wait()
+		stale, err := getModelsDevCapabilities(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "First", stale["future"].Name)
+		time.Sleep(modelsDevRetryInterval)
+		synctest.Wait()
+		updated, err := getModelsDevCapabilities(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "Second", updated["future"].Name)
+		assert.NotContains(t, updated, "amazon.nova", "removed capabilities are not retained after a successful refresh")
+		assert.Equal(t, "First", first["future"].Name, "published snapshots remain immutable")
+		var entry codexModel
+		entry.setReasoningLevels(updated["future"])
+		require.Len(t, entry.SupportedReasoningLevels, 2)
+		assert.Equal(t, "persistent", entry.SupportedReasoningLevels[1].Effort)
+		assert.Equal(t, "medium", entry.DefaultReasoningLevel)
+		time.Sleep(modelsDevRefreshInterval)
+		synctest.Wait()
+		retained, err := getModelsDevCapabilities(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "Second", retained["future"].Name)
+		assert.Equal(t, []string{"", `"v1"`, `"v1"`, `"v1"`, `"v2"`}, tags)
+	})
+}
+
 func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.Token{}))
@@ -765,12 +857,17 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 	withSelfUseModeEnabled(t)
 	originalCatalog := modelsDevCatalog
 	modelsDevCatalog = &modelsDevCapabilityCache{}
-	t.Cleanup(func() { modelsDevCatalog = originalCatalog })
+	t.Cleanup(func() {
+		if timer := modelsDevCatalog.timer; timer != nil {
+			timer.Stop()
+		}
+		modelsDevCatalog = originalCatalog
+	})
 
 	var fetches, sourceMode atomic.Int32
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fetches.Add(1)
-		if r.URL.Path != "/api.json" {
+		if r.URL.Path != "/experimental/v2.0/api.json" || r.URL.Query().Get("include") != "openai-codex" {
 			http.NotFound(w, r)
 			return
 		}
@@ -782,12 +879,16 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 		default:
 			_, _ = w.Write([]byte(`{
 				"a-reseller":{"models":{
-					"gpt-5.2-codex":{"id":"gpt-5.2-codex","canonical_model_id":"openai/gpt-5.2-codex","name":"Reseller Codex","limit":{"context":1000}},
-					"deployment-id":{"id":"deployment-id","canonical_model_id":"openai/canonical-only","name":"Canonical only","reasoning":true,"reasoning_options":[{"type":"budget_tokens","min":1024}],"tool_call":true,"modalities":{"input":["text","audio","video"]},"limit":{"input":2048}}
+					"gpt-5.2-codex":{"id":"gpt-5.2-codex","canonical_id":"openai/gpt-5.2-codex","name":"Reseller Codex","capabilities":{"reasoning":{"supported":false}},"limit":{"context":1000}},
+					"deployment-id":{"id":"deployment-id","canonical_id":"openai/canonical-only","name":"Canonical only","capabilities":{"reasoning":{"supported":true,"budget":{"min":1024}},"tools":{"supported":true}},"modalities":{"input":["text","audio/wav","audio/mp3","video/mp4"]},"limit":{"input":2048}}
 				}},
 				"openai":{"models":{
-					"gpt-5.2-codex":{"id":"gpt-5.2-codex","canonical_model_id":"openai/gpt-5.2-codex","name":"GPT-5.2 Codex","description":"Coding model","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh"]}],"tool_call":true,"modalities":{"input":["text","image","pdf"]},"limit":{"context":400000,"input":272000}},
-					"zz-plain-chat":{"id":"zz-plain-chat","name":"Plain Chat","reasoning":false,"tool_call":false,"modalities":{"input":["text"]},"limit":{"context":8192}}
+					"gpt-5.2-codex":{"id":"gpt-5.2-codex","canonical_id":"openai/gpt-5.2-codex","name":"GPT-5.2 Codex","description":"Coding model","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh"]},"tools":{"supported":true}},"modalities":{"input":["text","image/png","image/jpeg","application/pdf"]},"limit":{"context":400000,"input":272000}},
+					"gpt-6.2-astra":{"id":"gpt-6.2-astra","canonical_id":"openai/gpt-6.2-astra","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},"api":{"chat-completions":{"capabilities":{"reasoning":{"supported":true,"effort":["disabled"]}}}}},
+					"gpt-6.3-astra":{"id":"gpt-6.3-astra","canonical_id":"openai/gpt-6.3-astra","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},"api":{"responses":{"capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max","disabled"]}}}}},
+					"health-deployment":{"id":"health-deployment","canonical_id":"openai/gpt-6.3-astra-healthcare","capabilities":{"reasoning":{"supported":true,"effort":["medium"]}},"api":{"responses":{"capabilities":{"reasoning":{"supported":true,"effort":["high","disabled"]}}}}},
+					"explicit-mode":{"id":"explicit-mode","capabilities":{"reasoning":{"supported":true,"effort":["disabled","persistent","high","persistent"]}}},
+					"zz-plain-chat":{"id":"zz-plain-chat","name":"Plain Chat","capabilities":{"reasoning":{"supported":false},"tools":{"supported":false}},"modalities":{"input":["text"]},"limit":{"context":8192}}
 				}}
 			}`))
 		}
@@ -811,6 +912,11 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 	require.NoError(t, model.DB.Create(&[]model.Ability{
 		{Group: "default", Model: "gpt-5.2-codex", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "openai/gpt-5.2-codex", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "gpt-6.2-astra", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "gpt-6.3-astra", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "openai/gpt-6.3-astra", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "health-deployment", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "explicit-mode", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "canonical-only", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-plain-chat", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-custom-coding", ChannelId: 1, Enabled: true},
@@ -827,7 +933,7 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 		{
 			UserId: user.Id, Key: "codexmodelskey", Status: common.TokenStatusEnabled,
 			ExpiredTime: -1, UnlimitedQuota: true, ModelLimitsEnabled: true,
-			ModelLimits: "gpt-5.2-codex,openai/gpt-5.2-codex,canonical-only,zz-plain-chat,zz-custom-coding,GPT-5.10,gpt-5.2,gpt_5.2,gpt/5.2,zz-disabled,zz-other-group,zz-missing",
+			ModelLimits: "gpt-5.2-codex,openai/gpt-5.2-codex,gpt-6.2-astra,gpt-6.3-astra,openai/gpt-6.3-astra,health-deployment,explicit-mode,canonical-only,zz-plain-chat,zz-custom-coding,GPT-5.10,gpt-5.2,gpt_5.2,gpt/5.2,zz-disabled,zz-other-group,zz-missing",
 		},
 		{
 			UserId: user.Id, Key: "codexemptymodelskey", Status: common.TokenStatusEnabled,
@@ -852,7 +958,7 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 			ListModels(c, format.modelType)
 		})
 	}
-	// Transport and parse failures must not poison the permanent cache.
+	// Cold load failures must not poison the cache.
 	for mode := range 2 {
 		sourceMode.Store(int32(mode))
 		recorder := httptest.NewRecorder()
@@ -892,7 +998,10 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 		key  string
 		want []string
 	}{
-		{name: "cached models with upstream offline", key: "codexmodelskey", want: []string{"canonical-only", "gpt_5.2", "GPT-5.10", "gpt-5.2", "gpt-5.2-codex", "gpt/5.2", "openai/gpt-5.2-codex", "zz-custom-coding", "zz-plain-chat"}},
+		{name: "cached models with upstream offline", key: "codexmodelskey", want: []string{
+			"canonical-only", "explicit-mode", "gpt_5.2", "GPT-5.10", "gpt-5.2", "gpt-5.2-codex", "gpt-6.2-astra", "gpt-6.3-astra",
+			"gpt/5.2", "health-deployment", "openai/gpt-5.2-codex", "openai/gpt-6.3-astra", "zz-custom-coding", "zz-plain-chat",
+		}},
 		{name: "empty catalog", key: "codexemptymodelskey", want: []string{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -916,6 +1025,14 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 				assert.Equal(t, true, item["supported_in_api"])
 				assert.Equal(t, float64(i), item["priority"], "Codex priority follows the sorted model order")
 				assert.NotEmpty(t, item["base_instructions"])
+				levels, ok := item["supported_reasoning_levels"].([]any)
+				require.True(t, ok)
+				efforts := make([]any, 0, len(levels))
+				for _, level := range levels {
+					preset, ok := level.(map[string]any)
+					require.True(t, ok)
+					efforts = append(efforts, preset["effort"])
+				}
 				switch slug {
 				case "gpt-5.2-codex", "openai/gpt-5.2-codex":
 					assert.Equal(t, "GPT-5.2 Codex", item["display_name"])
@@ -924,15 +1041,15 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 					assert.Equal(t, float64(272000), item["context_window"])
 					assert.Equal(t, []any{"text", "image"}, item["input_modalities"])
 					assert.Equal(t, "unified_exec", item["shell_type"])
-					levels, ok := item["supported_reasoning_levels"].([]any)
-					require.True(t, ok)
-					efforts := make([]any, 0, len(levels))
-					for _, level := range levels {
-						preset, ok := level.(map[string]any)
-						require.True(t, ok)
-						efforts = append(efforts, preset["effort"])
-					}
 					assert.Equal(t, []any{"low", "medium", "high", "xhigh"}, efforts)
+				case "gpt-6.2-astra":
+					assert.Equal(t, []any{"low", "medium", "high", "xhigh", "max"}, efforts)
+				case "gpt-6.3-astra", "openai/gpt-6.3-astra":
+					assert.Equal(t, []any{"low", "medium", "high", "xhigh", "max", "persistent"}, efforts)
+					assert.Equal(t, "medium", item["default_reasoning_level"])
+				case "health-deployment", "explicit-mode":
+					assert.Equal(t, []any{"high", "persistent"}, efforts)
+					assert.Equal(t, "high", item["default_reasoning_level"])
 				case "canonical-only":
 					assert.Equal(t, "Canonical only", item["display_name"])
 					assert.Equal(t, float64(2048), item["context_window"])
@@ -1003,5 +1120,5 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 			}
 		})
 	}
-	assert.Equal(t, int32(3), fetches.Load(), "a successful catalog has no refresh or expiry")
+	assert.Equal(t, int32(3), fetches.Load(), "reads before the scheduled refresh reuse the catalog")
 }
