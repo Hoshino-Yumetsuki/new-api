@@ -704,27 +704,35 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 	assert.Equal(t, 3000, user.UsedQuota)
 }
 
-func assertResponsesSSETerminal(t *testing.T, body []byte, terminal string) {
+// Native HTTP replies restore the client model, but must preserve the rest of
+// the upstream payload, including usage and errors. WebSocket frames stay raw.
+func assertBillingHTTPPayload(t *testing.T, upstream, client string) {
 	t.Helper()
-	var expected map[string]any
-	require.NoError(t, common.UnmarshalJsonStr(terminal, &expected))
+	var expected, actual map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(upstream, &expected))
+	require.NoError(t, common.UnmarshalJsonStr(client, &actual))
 	if response, ok := expected["response"].(map[string]any); ok {
 		response["model"] = "ws-billing"
+	} else if expected["type"] == "message" {
+		expected["model"] = "ws-billing"
+	} else if expected["candidates"] != nil || expected["usageMetadata"] != nil {
+		expected["modelVersion"] = "ws-billing"
 	}
-	terminals := 0
+	assert.Equal(t, expected, actual)
+}
+
+func assertBillingSSE(t *testing.T, body []byte, events []string) {
+	t.Helper()
+	var frames []string
 	for line := range strings.SplitSeq(string(body), "\n") {
-		data, ok := strings.CutPrefix(line, "data: ")
-		if !ok || data == "[DONE]" {
-			continue
-		}
-		var event map[string]any
-		require.NoError(t, common.UnmarshalJsonStr(data, &event))
-		if event["type"] == expected["type"] {
-			terminals++
-			assert.Equal(t, expected, event, "SSE preserves the terminal payload while restoring the client model")
+		if data, ok := strings.CutPrefix(line, "data: "); ok {
+			frames = append(frames, data)
 		}
 	}
-	assert.Equal(t, 1, terminals, "the terminal event must be delivered exactly once")
+	require.Len(t, frames, len(events), "each upstream event must be delivered exactly once")
+	for i, event := range events {
+		assertBillingHTTPPayload(t, event, frames[i])
+	}
 }
 
 // Both transports must reach the same upstream target with the same
@@ -790,7 +798,7 @@ func TestResponsesWebSocketDialsNativeResponsesChannelTypes(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, response.Body.Close())
 			assert.Equal(t, http.StatusOK, response.StatusCode)
-			assertResponsesSSETerminal(t, body, terminal)
+			assertBillingSSE(t, body, []string{terminal})
 			select {
 			case <-fixture.httpDone:
 			case <-time.After(3 * time.Second):
@@ -1066,10 +1074,7 @@ func TestResponsesEmptyFailureBilling(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, response.Body.Close())
 					require.Equal(t, http.StatusOK, response.StatusCode)
-					assert.Equal(t, len(tc.events), strings.Count(string(body), "data: "), "no retry or extra error after a terminal")
-					for _, event := range tc.events {
-						assert.Contains(t, string(body), event)
-					}
+					assertBillingSSE(t, body, tc.events)
 				} else {
 					require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"hi"}`)))
 					for _, event := range tc.events {
@@ -1179,36 +1184,42 @@ func TestChatAndClaudeEmptyFailureBilling(t *testing.T) {
 	const responses = "/v1/responses"
 	const role = `{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`
 	const input = `{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":0,"total_tokens":1000}}`
+	const text = `{"choices":[{"delta":{"content":"hello"}}]}`
 	const chatError = `{"error":{"type":"server_error","message":"Overloaded"}}`
+	const toolStop = `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`
 	const start = `{"type":"message_start","message":{"id":"m1","model":"gpt-4o","usage":{"input_tokens":1000,"output_tokens":0}}}`
+	const hidden = `{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`
 	const created = `{"type":"response.created","response":{"id":"r","status":"in_progress"}}`
 	const incomplete = `{"type":"response.incomplete","response":{"id":"r","status":"incomplete","output":[],"usage":{"input_tokens":1000,"output_tokens":0}}}`
 	for _, tc := range []struct {
-		name, path      string
-		events          []string
-		upstream        string
-		upstreamFailure bool
-		wantQuota       int
-		wantMessage     string
+		name, path string
+		events     []string
+		upstream   string
+		refund     bool // A relay error refunds the reservation without writing a consume log.
+		wantQuota  int
+		wantError  string
 	}{
-		{name: "chat empty text part", path: chat, events: []string{`{"choices":[{"delta":{"content":[{"type":"text","text":""}]}}]}`, input}},
-		{name: "responses via claude cut short", path: responses, upstream: messages, events: []string{start}},
+		{name: "chat empty text part", path: chat, events: []string{role, `{"choices":[{"delta":{"content":[{"type":"text","text":""}]}}]}`, input}, refund: true, wantError: "bad_response_body"},
+		{name: "responses via claude cut short", path: responses, upstream: messages, events: []string{start}, refund: true, wantError: "server_error"},
 		{name: "responses via claude normal stop", path: responses, upstream: messages, events: []string{start, `{"type":"message_stop"}`}, wantQuota: 1000},
-		{name: "chat via claude hidden reasoning", path: chat, upstream: messages, events: []string{start, `{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`}, wantQuota: 1000},
+		{name: "chat via claude hidden reasoning cut short", path: chat, upstream: messages, events: []string{start, hidden}, refund: true, wantError: "bad_response"},
+		{name: "chat via claude hidden reasoning", path: chat, upstream: messages, events: []string{start, hidden, `{"type":"content_block_stop","index":0}`, `{"type":"message_stop"}`}, wantQuota: 1000},
 		{name: "chat via responses encrypted reasoning", path: chat, upstream: responses, events: []string{created, `{"type":"response.output_item.done","item":{"type":"reasoning","summary":[],"encrypted_content":"opaque"}}`, incomplete}, wantQuota: 1000},
-		{name: "responses via chat tool counted once", path: responses, upstream: chat, events: []string{role, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"fn","type":"function","function":{"name":"billing_lookup","arguments":"{}"}}]}}]}`, input}, wantQuota: 1500},
-		{name: "chat input only", path: chat, events: []string{role, input}},
-		{name: "responses via chat cut short", path: responses, upstream: chat, events: []string{role, input}},
+		{name: "responses via chat tool counted once", path: responses, upstream: chat, events: []string{role, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"fn","type":"function","function":{"name":"billing_lookup","arguments":"{}"}}]}}]}`, toolStop, input, "[DONE]"}, wantQuota: 1500},
+		{name: "chat input only", path: chat, events: []string{role, input}, refund: true, wantError: "bad_response"},
+		{name: "responses via chat cut short", path: responses, upstream: chat, events: []string{role, input}, wantError: "server_error"},
 		{name: "responses via chat normal stop", path: responses, upstream: chat, events: []string{role, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, input, "[DONE]"}, wantQuota: 1000},
-		{name: "chat failure finish reason", path: chat, events: []string{role, `{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, input, "[DONE]"}},
-		{name: "chat inline error", path: chat, events: []string{role, input, chatError, "[DONE]"}, wantMessage: "Overloaded"},
-		{name: "chat error before usage", path: chat, events: []string{role, chatError, input, "[DONE]"}, wantMessage: "Overloaded"},
-		{name: "chat error after output", path: chat, events: []string{role, `{"choices":[{"delta":{"content":"hello"}}]}`, chatError, input, "[DONE]"}, wantQuota: 1000, wantMessage: "Overloaded"},
+		{name: "chat failure finish reason", path: chat, events: []string{role, `{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, input, "[DONE]"}, refund: true, wantError: "bad_response"},
+		{name: "chat inline error", path: chat, events: []string{role, input, chatError, "[DONE]"}, refund: true, wantError: "Overloaded"},
+		{name: "chat error before usage", path: chat, events: []string{role, chatError, input, "[DONE]"}, refund: true, wantError: "Overloaded"},
+		{name: "chat error after output and usage", path: chat, events: []string{role, text, input, chatError, "[DONE]"}, wantQuota: 1000, wantError: "Overloaded"},
+		// Usage after the error is ignored. The local prompt estimate is 3 tokens for user/hello + 6 framing tokens.
+		{name: "chat error after output", path: chat, events: []string{role, text, chatError, input, "[DONE]"}, wantQuota: 9, wantError: "Overloaded"},
 		{name: "claude startup only", path: messages, events: []string{start}},
-		{name: "claude explicit error", upstreamFailure: true, path: messages, events: []string{start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`}, wantMessage: "Overloaded"},
-		{name: "chat via responses cut short", path: chat, upstream: responses, events: []string{created}},
+		{name: "claude explicit error", refund: true, path: messages, events: []string{start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`}, wantError: "Overloaded"},
+		{name: "chat via responses cut short", path: chat, upstream: responses, events: []string{created}, refund: true, wantError: "bad_response"},
 		{name: "claude via responses incomplete", path: messages, upstream: responses, events: []string{created, incomplete}},
-		{name: "chat delivered tool", path: chat, events: []string{role, `{"choices":[{"delta":{"tool_calls":[{"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}`, input}, wantQuota: 1000},
+		{name: "chat delivered tool", path: chat, events: []string{role, `{"choices":[{"delta":{"tool_calls":[{"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}`, input}, wantQuota: 1000, wantError: "bad_response"},
 		{name: "claude completed empty", path: messages, events: []string{start, `{"type":"message_stop"}`}, wantQuota: 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1245,26 +1256,28 @@ func TestChatAndClaudeEmptyFailureBilling(t *testing.T) {
 			}).Error)
 			recorder := fixture.relayTextEvents(t, format, true, upstreamPath, tc.events)
 			body := recorder.Body.String()
-			if tc.wantMessage != "" {
-				assert.Equal(t, 1, strings.Count(body, tc.wantMessage), body)
-			}
-			if tc.upstreamFailure {
+			if tc.refund {
 				assertResponsesWSAccounting(t, fixture, nil)
-				assert.Equal(t, 1, strings.Count(body, "event: error\n"), body)
-				return
+			} else {
+				assertResponsesWSAccounting(t, fixture, []int{tc.wantQuota})
 			}
-			assertResponsesWSAccounting(t, fixture, []int{tc.wantQuota})
-			assert.Equal(t, http.StatusOK, recorder.Code)
-			if tc.wantMessage == "" {
+			assert.Equal(t, http.StatusOK, recorder.Code, body)
+			if tc.wantError == "" {
 				assert.NotContains(t, body, `"error":`)
+				assert.NotContains(t, body, "event: error\n")
+			} else {
+				assert.Contains(t, body, tc.wantError)
+				assert.Equal(t, 1, strings.Count(body, `"error":`), body)
+				if tc.path != chat {
+					assert.Equal(t, 1, strings.Count(body, "event: error\n"), body)
+				}
 			}
 			switch tc.path {
 			case chat:
 				assert.Equal(t, 1, strings.Count(body, "[DONE]"), body)
 			case responses:
-				assert.Equal(t, 1, strings.Count(body, "event: response.completed\n"), body)
-			case messages:
-				assert.NotContains(t, body, "event: error\n")
+				assert.Equal(t, 1, strings.Count(body, "event: response.completed\n")+strings.Count(body, "event: response.failed\n"), body)
+				assert.Equal(t, tc.wantError != "", strings.Contains(body, "event: response.failed\n"), body)
 			}
 		})
 	}
@@ -1322,7 +1335,7 @@ func TestGeminiEmptyFailureBilling(t *testing.T) {
 			assertResponsesWSAccounting(t, fixture, []int{tc.wantQuota})
 			assert.Equal(t, http.StatusOK, recorder.Code)
 			if tc.format == types.RelayFormatGemini {
-				assert.Equal(t, "data: "+strings.Join(events, "\n\ndata: ")+"\n\n", body)
+				assertBillingSSE(t, recorder.Body.Bytes(), events)
 			} else {
 				assert.NotContains(t, body, "empty_response")
 				assert.NotContains(t, body, "response.failed")
@@ -1359,6 +1372,7 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 		client          types.RelayFormat
 		upstream, body  string
 		upstreamStatus  int
+		retryStatus     int // Final client status when conversion fails before sending any output.
 		disabled, fixed bool
 		audio           bool
 		wantQuota       int
@@ -1400,9 +1414,9 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 		{name: "gemini blocked", client: types.RelayFormatGemini, upstream: gemini, body: `{"promptFeedback":{"blockReason":"SAFETY"},` + metadata + `}`, wantQuota: 1000},
 		{name: "gemini audio", client: types.RelayFormatGemini, upstream: gemini, body: `{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/mpeg","data":"YQ=="}}]}}],` + metadata + `}`, wantQuota: 1000},
 		{name: "chat via gemini", client: types.RelayFormatOpenAI, upstream: gemini, body: `{"candidates":[],` + metadata + `}`},
-		{name: "claude via responses", client: types.RelayFormatClaude, upstream: responses, body: failed},
-		{name: "chat via buffered responses", client: types.RelayFormatOpenAI, upstream: responses, body: "data: " + `{"type":"response.created","response":{"status":"in_progress"}}` + "\n\n", fixed: true},
-		{name: "buffered partial output", client: types.RelayFormatOpenAI, upstream: responses, body: "data: " + `{"type":"response.output_text.delta","delta":"hello"}` + "\n\n", fixed: true, wantQuota: 1000},
+		{name: "claude via responses", client: types.RelayFormatClaude, upstream: responses, body: failed, retryStatus: http.StatusInternalServerError},
+		{name: "chat via buffered responses", client: types.RelayFormatOpenAI, upstream: responses, body: "data: " + `{"type":"response.created","response":{"status":"in_progress"}}` + "\n\n", fixed: true, retryStatus: http.StatusBadGateway},
+		{name: "buffered partial output", client: types.RelayFormatOpenAI, upstream: responses, body: "data: " + `{"type":"response.output_text.delta","delta":"hello"}` + "\n\n", fixed: true, retryStatus: http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			model_setting.GetGlobalSettings().ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{
@@ -1443,6 +1457,15 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 				common.RetryTimes = 0
 			}
 			recorder := fixture.relayText(t, tc.client, false)
+			if tc.retryStatus != 0 {
+				// A failed conversion or truncated buffer never reached the client.
+				assert.EqualValues(t, 1+common.RetryTimes, attempts.Load())
+				assert.Equal(t, tc.retryStatus, recorder.Code)
+				assert.Contains(t, recorder.Body.String(), `"error":`)
+				assert.NotContains(t, recorder.Body.String(), "hello")
+				assertResponsesWSAccounting(t, fixture, nil)
+				return
+			}
 			assert.Equal(t, int32(1), attempts.Load())
 			if tc.upstreamStatus != 0 || tc.body == "" {
 				assertResponsesWSAccounting(t, fixture, nil)
@@ -1462,7 +1485,7 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 			}
 			if tc.upstream == responses && tc.client == types.RelayFormatOpenAIResponses ||
 				tc.upstream == chat || tc.upstream == claude || tc.client == types.RelayFormatGemini {
-				assert.JSONEq(t, tc.body, recorder.Body.String())
+				assertBillingHTTPPayload(t, tc.body, recorder.Body.String())
 			}
 			var log model.Log
 			require.NoError(t, model.LOG_DB.Where("token_id = ?", fixture.token.Id).Take(&log).Error)
@@ -1491,7 +1514,7 @@ func TestChatPartialUsageSettlement(t *testing.T) {
 			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
 				if stream {
 					w.Header().Set("Content-Type", "text/event-stream")
-					_, _ = fmt.Fprintf(w, "data: %s\n\n", body)
+					_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", body)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -1500,6 +1523,7 @@ func TestChatPartialUsageSettlement(t *testing.T) {
 			recorder := fixture.relayText(t, types.RelayFormatOpenAI, stream)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			if stream {
+				assert.NotContains(t, recorder.Body.String(), `"error":`)
 				assert.Equal(t, 1, strings.Count(recorder.Body.String(), "[DONE]"))
 			} else {
 				var response dto.OpenAITextResponse
@@ -1563,9 +1587,10 @@ func TestConvertedStreamSettlement(t *testing.T) {
 		{"both counts zero with delivered text", chat, responsesPath, false, []string{text, noCount}, "hello world", 1020},
 		{"forwarded zero keeps reported output", chat, responsesPath, false, []string{text, finalZero}, "hello world", 1050},
 		{"missing output count", chat, responsesPath, false, []string{text, inputOnly}, "hello world", 1020},
-		{"terminal tool", chat, responsesPath, false, []string{terminal}, "billing_lookup", 1500},
-		{"replayed tool", chat, responsesPath, false, []string{item, item, terminal}, "billing_lookup", 1500},
-		{"tool aliases across events", chat, responsesPath, false, []string{added, doneByCall, finalByID}, "billing_lookup", 1500},
+		// No output_tokens: 1000 input + 4 estimated name/argument tokens at 10 each + one 500 tool fee.
+		{"terminal tool", chat, responsesPath, false, []string{terminal}, "billing_lookup", 1540},
+		{"replayed tool", chat, responsesPath, false, []string{item, item, terminal}, "billing_lookup", 1540},
+		{"tool aliases across events", chat, responsesPath, false, []string{added, doneByCall, finalByID}, "billing_lookup", 1540},
 		{"invalid Claude tool", chat, claudePath, false, []string{claudeStart, claudeText, `{"type":"content_block_start","content_block":{"type":"tool_use","name":"billing_lookup","id":"fn","input":{}}}`}, "missing index", 1010},
 		{"orphan Claude arguments", chat, claudePath, false, []string{claudeStart, claudeText, `{"type":"content_block_delta","index":8,"delta":{"type":"input_json_delta","partial_json":"this should not be counted"}}`}, "unknown content block index", 1010},
 	} {
@@ -1691,7 +1716,8 @@ func TestReplayedToolSettlement(t *testing.T) {
 	}{
 		{"Claude to Chat", constant.ChannelTypeAnthropic, types.RelayFormatOpenAI, "/v1/messages", []string{
 			`{"type":"message_start","message":{"id":"m","model":"gpt-4o","usage":{"input_tokens":1000}}}`,
-			claudeTool, claudeTool, `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`, `{"type":"message_stop"}`,
+			claudeTool, claudeTool, `{"type":"content_block_stop","index":1}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`, `{"type":"message_stop"}`,
 		}},
 		{"Gemini", constant.ChannelTypeGemini, types.RelayFormatGemini, "/v1beta/models/gemini-2.5-flash:streamGenerateContent", []string{
 			geminiTool, geminiTool, `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":5,"totalTokenCount":1005}}`,
@@ -1706,7 +1732,13 @@ func TestReplayedToolSettlement(t *testing.T) {
 			require.NoError(t, model.DB.Model(fixture.channel).Updates(fields).Error)
 			rec := fixture.relayTextEvents(t, tc.format, true, tc.path, tc.events)
 			require.Equal(t, http.StatusOK, rec.Code)
-			assert.Equal(t, 2, strings.Count(rec.Body.String(), "billing_lookup"), "preserve both upstream frames")
+			body := rec.Body.String()
+			if tc.format == types.RelayFormatOpenAI {
+				assert.Equal(t, 1, strings.Count(body, "billing_lookup"), "a replayed block must not duplicate the Chat call")
+				assert.Contains(t, body, `"finish_reason":"tool_calls"`)
+			} else {
+				assert.Equal(t, 2, strings.Count(body, "billing_lookup"), "native Gemini preserves both frames")
+			}
 			assertResponsesWSAccounting(t, fixture, []int{1550})
 		})
 	}
@@ -1992,7 +2024,7 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, response.Body.Close())
 					assert.Equal(t, http.StatusOK, response.StatusCode)
-					assertResponsesSSETerminal(t, body, terminal)
+					assertBillingSSE(t, body, events)
 				} else {
 					require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","stream_id":"planner","model":"ws-billing","input":"hi","max_output_tokens":1}`)))
 					for _, expected := range events {
