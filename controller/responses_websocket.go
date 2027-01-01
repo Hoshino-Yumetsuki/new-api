@@ -112,6 +112,12 @@ func newResponsesWSRequestRunner(c *gin.Context) relay.ResponsesWSRequestRunner 
 }
 
 func ResponsesWebSocket(c *gin.Context) {
+	// Codex can retry over SSE on a rejected upgrade, but not after a
+	// model_not_found event on an already established socket.
+	if relay.ResponsesWSRequiresHTTP(c) {
+		c.AbortWithStatus(http.StatusUpgradeRequired)
+		return
+	}
 	requestID := c.GetString(common.RequestIdKey)
 	runner := newResponsesWSRequestRunner(c)
 	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)

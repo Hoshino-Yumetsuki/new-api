@@ -1098,6 +1098,30 @@ func checkResponsesWSModelAccess(c *gin.Context, modelName string) *types.NewAPI
 	return nil
 }
 
+// ResponsesWSRequiresHTTP reports whether the Codex handshake hints at a
+// model with a route but no WebSocket channel. The hint never authorizes or
+// pins a request: response.create still selects using the actual model.
+func ResponsesWSRequiresHTTP(c *gin.Context) bool {
+	hint, _, _ := strings.Cut(c.GetHeader("X-Codex-Routing-Hint"), ";")
+	name, ok := strings.CutPrefix(hint, "model=")
+	if !ok || name == "" || strings.ContainsAny(name, " \t,") || !websocket.IsWebSocketUpgrade(c.Request) {
+		return false
+	}
+	if checkResponsesWSModelAccess(c, name) != nil {
+		return false
+	}
+	if len(service.GetChannelConstraints(c).Pins) != 0 {
+		return false
+	}
+
+	group := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
+	groups := []string{group}
+	if group == "auto" {
+		groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, appconstant.ContextKeyUserGroup))
+	}
+	return appmodel.ResponsesHTTPOnly(c.Request.Context(), groups, name)
+}
+
 // selectResponsesWSChannel narrows the shared HTTP selection to channels that
 // speak the Responses WebSocket protocol and renders its outcome as a
 // non-retryable NewAPIError.

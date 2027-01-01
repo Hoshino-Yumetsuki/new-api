@@ -2,6 +2,7 @@ package model
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -132,6 +133,56 @@ func SyncChannelCache(frequency int) {
 		common.SysLog(common.LogText("syncing channels from database"))
 		InitChannelCache()
 	}
+}
+
+// ResponsesHTTPOnly checks transport availability without picking a channel.
+// A missing route or a lookup failure leaves the normal request error intact.
+func ResponsesHTTPOnly(ctx context.Context, groups []string, modelName string) bool {
+	if len(groups) == 0 {
+		return false
+	}
+	names := routingModelNames(modelName)
+	filters := []dto.ChannelFilter{
+		{Kind: dto.FilterRequestPath, RequestPath: "/v1/responses"},
+		{Kind: dto.FilterTaskPluginIdentity, RequestPath: "/v1/responses"},
+		{Kind: dto.FilterResponsesWebSocket},
+	}
+	hasHTTP := false
+	supportsWebSocket := func(ch *Channel) bool {
+		ok, rejectedBy := ChannelSatisfiesFilters(ch, modelName, filters)
+		// Only a rejection by the final, transport-specific filter proves
+		// there is a route for the equivalent HTTP request.
+		if rejectedBy == dto.FilterResponsesWebSocket {
+			hasHTTP = true
+		}
+		return ok
+	}
+	if common.MemoryCacheEnabled {
+		channelSyncLock.RLock()
+		defer channelSyncLock.RUnlock()
+		for _, group := range groups {
+			for _, name := range names {
+				for _, id := range group2model2channels[group][name] {
+					if supportsWebSocket(channelsIDM[id]) {
+						return false
+					}
+				}
+			}
+		}
+		return hasHTTP
+	}
+
+	// One lookup across all eligible groups. Never load channel keys for a hint.
+	db := DB.WithContext(ctx)
+	ids := db.Model(&Ability{}).Select("channel_id").Where(map[string]any{"group": groups, "model": names, "enabled": true})
+	var channels []*Channel
+	if err := db.Select("id", "type", "setting", "settings").Where("status = ? AND id IN (?)", common.ChannelStatusEnabled, ids).Find(&channels).Error; err != nil {
+		return false
+	}
+	if slices.ContainsFunc(channels, supportsWebSocket) {
+		return false
+	}
+	return hasHTTP
 }
 
 func GetRandomSatisfiedChannel(

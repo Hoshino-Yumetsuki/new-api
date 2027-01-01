@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -156,6 +158,76 @@ func TestCodexRelayAliases(t *testing.T) {
 			assert.Equal(t, "disabled", gjson.Get(requests[0].Body, "reasoning.effort").Str)
 		}
 	}
+}
+
+func TestCodexWebSocketTransportNegotiation(t *testing.T) {
+	const name = "gpt-6.3-astra"
+	h := newRelayHarness(t)
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "http-key")
+	channel.Models = name
+	channel.Priority = common.GetPointer(int64(10))
+	h.install(t, channel)
+	url := "ws" + strings.TrimPrefix(h.gateway.URL, "http") + "/v1/codex/responses"
+	headers := http.Header{"X-Codex-Routing-Hint": {"model=" + name + ";tier=priority"}}
+	_, resp, err := websocket.DefaultDialer.Dial(url, headers)
+	require.ErrorIs(t, err, websocket.ErrBadHandshake)
+	require.NotNil(t, resp)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	headers.Set("Authorization", "Bearer "+relayTestToken)
+	for _, cache := range []bool{false, true} {
+		common.MemoryCacheEnabled = cache
+		_, resp, err = websocket.DefaultDialer.Dial(url, headers)
+		require.ErrorIs(t, err, websocket.ErrBadHandshake)
+		require.NotNil(t, resp)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusUpgradeRequired, resp.StatusCode, "cache=%t", cache)
+	}
+
+	// Neither an unknown model nor a forbidden one should disclose a route
+	// through the upgrade status. Authorization still applies to each create.
+	limited := &model.Token{
+		UserId: h.userID, Key: "limitedrelaytoken", Status: common.TokenStatusEnabled,
+		ExpiredTime: -1, UnlimitedQuota: true, ModelLimitsEnabled: true, ModelLimits: relayTestModel,
+	}
+	require.NoError(t, model.DB.Create(limited).Error)
+	for _, tc := range []struct {
+		key, model string
+		status     int
+	}{
+		{relayTestToken, "not-configured", http.StatusNotFound},
+		{limited.Key, name, http.StatusForbidden},
+	} {
+		headers.Set("Authorization", "Bearer "+tc.key)
+		headers.Set("X-Codex-Routing-Hint", "model="+tc.model)
+		ws, _, err := websocket.DefaultDialer.Dial(url, headers)
+		require.NoError(t, err)
+		require.NoError(t, ws.SetReadDeadline(time.Now().Add(3*time.Second)))
+		require.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"`+tc.model+`","input":"hi"}`)))
+		_, event, err := ws.ReadMessage()
+		require.NoError(t, err)
+		assert.Equal(t, int64(tc.status), gjson.GetBytes(event, "status").Int())
+		require.NoError(t, ws.Close())
+		h.waitIdle(t)
+	}
+
+	// Even a lower-priority WebSocket route should keep the upgrade available.
+	native := h.newChannel(constant.ChannelTypeOpenAI, "ws-key")
+	native.Models = name
+	native.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	require.NoError(t, native.Insert())
+	model.InitChannelCache()
+	headers.Set("Authorization", "Bearer "+relayTestToken)
+	headers.Set("X-Codex-Routing-Hint", "model="+name)
+	for _, cache := range []bool{false, true} {
+		common.MemoryCacheEnabled = cache
+		ws, _, err := websocket.DefaultDialer.Dial(url, headers)
+		require.NoError(t, err)
+		require.NoError(t, ws.Close())
+		h.waitIdle(t)
+	}
+	assert.Empty(t, h.upstream.captured())
 }
 
 func TestCodexRelayAccess(t *testing.T) {
