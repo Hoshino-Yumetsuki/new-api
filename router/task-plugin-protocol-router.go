@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
@@ -11,6 +12,7 @@ import (
 )
 
 func SetTaskPluginProtocolRouter(router *gin.Engine) {
+	codex := router.Group(codexRelayPrefix, normalizeCodexRelayPath)
 	for _, protocol := range pluginruntime.HostProtocols() {
 		for _, operation := range protocol.Operations {
 			for _, method := range operation.Methods {
@@ -19,6 +21,9 @@ func SetTaskPluginProtocolRouter(router *gin.Engine) {
 					panic(err)
 				}
 				router.Handle(method, operation.Path, handlers...)
+				if protocol.Name == "openai_responses" {
+					codex.Handle(method, strings.TrimPrefix(operation.Path, "/v1"), handlers...)
+				}
 			}
 		}
 	}

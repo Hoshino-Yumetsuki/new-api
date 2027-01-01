@@ -2,7 +2,7 @@
   "openapi": "3.0.1",
   "info": {
     "title": "AI模型接口",
-    "description": "",
+    "description": "Codex 兼容入口：客户端以 `/v1` 为基地址自动追加 `/codex` 时，使用 New API 的 Bearer API Key。`GET /v1/codex/models` 无需 `client_version` 即返回 Codex 模型目录。`POST /v1/codex/responses`（含 SSE）、`GET /v1/codex/responses`（WebSocket）、`GET /v1/codex/responses/{response_id}`、`POST /v1/codex/responses/compact` 和 `POST /v1/codex/alpha/search` 与对应的 `/v1` 接口共用渠道规则和计费方式。",
     "version": "1.0.0"
   },
   "tags": [

@@ -12,6 +12,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const codexRelayPrefix = "/v1/codex"
+
+// Plugins, channel filters and upstream URLs use the canonical /v1 paths.
+func normalizeCodexRelayPath(c *gin.Context) {
+	req := c.Request
+	req.URL.Path = "/v1" + strings.TrimPrefix(req.URL.Path, codexRelayPrefix)
+	req.URL.RawPath = ""
+	req.RequestURI = req.URL.RequestURI()
+	c.Next()
+}
+
 func SetRelayRouter(router *gin.Engine) {
 	router.Use(middleware.CORS())
 	router.Use(middleware.DecompressRequestMiddleware())
@@ -70,16 +81,26 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		playgroundRouter.POST("/chat/completions", controller.Playground)
 	}
-	relayV1Router := router.Group("/v1")
-	relayV1Router.Use(middleware.RouteTag("relay"))
-	relayV1Router.Use(middleware.SystemPerformanceCheck())
-	relayV1Router.Use(middleware.TokenAuth())
-	{
-		// Responses WebSocket route. Channel selection happens after the first
-		// response.create event; each event runs the ordinary request limiter.
-		relayV1Router.GET("/responses", controller.ResponsesWebSocket)
+
+	codexRouter := router.Group(codexRelayPrefix, middleware.RouteTag("relay"))
+	codexRouter.GET("/models", middleware.TokenAuth(), func(c *gin.Context) {
+		controller.ListModels(c, constant.ChannelTypeCodex)
+	})
+	codexRouter.Use(normalizeCodexRelayPath)
+
+	relayV1Router := router.Group("/v1", middleware.RouteTag("relay"))
+	for _, group := range []*gin.RouterGroup{relayV1Router, codexRouter} {
+		group.Use(middleware.SystemPerformanceCheck(), middleware.TokenAuth())
+		// WebSocket requests select a channel and run the limiter per response.create.
+		group.GET("/responses", controller.ResponsesWebSocket)
+		group.Use(middleware.ModelRequestRateLimit())
+		group.POST("/responses/compact", middleware.Distribute(), func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatOpenAIResponsesCompaction)
+		})
+		group.POST("/alpha/search", middleware.Distribute(), func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatOpenAIAlphaSearch)
+		})
 	}
-	relayV1Router.Use(middleware.ModelRequestRateLimit())
 	{
 		// WebSocket 路由（统一到 Relay）
 		wsRouter := relayV1Router.Group("")
@@ -106,16 +127,6 @@ func SetRelayRouter(router *gin.Engine) {
 		})
 		httpRouter.POST("/chat/completions", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatOpenAI)
-		})
-
-		// response related routes
-		httpRouter.POST("/responses/compact", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIResponsesCompaction)
-		})
-
-		// alpha search related routes (Codex standalone web search)
-		httpRouter.POST("/alpha/search", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIAlphaSearch)
 		})
 
 		// DeepSeek Search and Fetch API routes

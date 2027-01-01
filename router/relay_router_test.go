@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,13 +10,16 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
@@ -56,6 +60,12 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 		{
 			name:          "Codex client version",
 			path:          "/v1/models?client_version=0.98.0",
+			headerName:    "Authorization",
+			expectedField: "models",
+		},
+		{
+			name:          "Codex path without client version",
+			path:          "/v1/codex/models",
 			headerName:    "Authorization",
 			expectedField: "models",
 		},
@@ -103,6 +113,86 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexRelayAliases(t *testing.T) {
+	h := newRelayHarness(t)
+	const body = `{"model":"` + relayTestModel + `","input":"work","reasoning":{"effort":"disabled"}}`
+	const reply = `{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1000,"output_tokens":200,"total_tokens":1200}}`
+	h.upstream.respond = respondWith(http.StatusOK, "application/json", reply)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-key"))
+	const query = "?trace=one%2Ftwo&trace=three"
+	standard := h.post(t, "/v1/responses"+query, body)
+	require.Equal(t, http.StatusOK, standard.status, standard.body)
+	aliased := h.post(t, "/v1/codex/responses"+query, body)
+	require.Equal(t, http.StatusOK, aliased.status, aliased.body)
+	assert.Equal(t, "resp_1", gjson.Get(aliased.body, "id").Str)
+	assert.Positive(t, aliased.quota)
+	assertBilledAlike(t, standard, aliased)
+	requests := h.upstream.captured()
+	require.Len(t, requests, 2)
+	assert.Equal(t, "/v1/responses"+query, requests[1].URL)
+	assert.Equal(t, "Bearer upstream-key", requests[1].Header.Get("Authorization"))
+	assert.Equal(t, "disabled", gjson.Get(requests[1].Body, "reasoning.effort").Str)
+
+	h.install(t, h.newChannel(constant.ChannelTypeCodex, `{"access_token":"codex-key","account_id":"account"}`))
+	const stream = `data: {"type":"response.completed","response":` + reply + "}\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct{ path, input, contentType, reply string }{
+		{"/responses", `{"model":"` + relayTestModel + `","input":"work","reasoning":{"effort":"disabled"},"stream":true}`, "text/event-stream", stream},
+		{"/responses/compact", `{"model":"` + relayTestModel + `","input":"work"}`, "application/json", `{"id":"resp_2","object":"response.compaction","output":[],"usage":{"input_tokens":1000,"output_tokens":200,"total_tokens":1200}}`},
+		{"/alpha/search", `{"model":"` + relayTestModel + `","query":"weather"}`, "application/json", `{"results":[]}`},
+	} {
+		h.upstream.reset()
+		h.upstream.respond = respondWith(http.StatusOK, tc.contentType, tc.reply)
+		out := h.post(t, "/v1/codex"+tc.path, tc.input)
+		require.Equal(t, http.StatusOK, out.status, "%s: %s", tc.path, out.body)
+		requests := h.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Equal(t, "/backend-api/codex"+tc.path, requests[0].URL)
+		if tc.path == "/responses" {
+			assert.Contains(t, out.header.Get("Content-Type"), "text/event-stream")
+			assert.Contains(t, out.body, "response.completed")
+			assert.Equal(t, "disabled", gjson.Get(requests[0].Body, "reasoning.effort").Str)
+		}
+	}
+}
+
+func TestCodexRelayAccess(t *testing.T) {
+	h := newRelayHarness(t)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/models"},
+		{http.MethodGet, "/responses"},
+		{http.MethodGet, "/responses/resp_1"},
+		{http.MethodPost, "/responses"},
+		{http.MethodPost, "/responses/compact"},
+		{http.MethodPost, "/alpha/search"},
+	} {
+		req, err := http.NewRequest(tc.method, h.gateway.URL+"/v1/codex"+tc.path, nil)
+		require.NoError(t, err)
+		resp, err := h.gateway.Client().Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "%s %s", tc.method, tc.path)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, h.gateway.URL+"/v1/codex/responses/resp_missing", nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+relayTestToken)
+	resp, err := h.gateway.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	assert.Contains(t, gjson.GetBytes(body, "error.message").Str, "resp_missing")
+	assert.Equal(t, http.StatusNotFound, h.post(t, "/v1/codex/chat/completions", relayTestBody).status)
+
+	url := "ws" + strings.TrimPrefix(h.gateway.URL, "http") + "/v1/codex/responses"
+	ws, _, err := websocket.DefaultDialer.Dial(url, http.Header{"Authorization": {"Bearer " + relayTestToken}})
+	require.NoError(t, err)
+	require.NoError(t, ws.Close())
+	h.waitIdle(t)
+	assert.Empty(t, h.upstream.captured())
 }
 
 func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
