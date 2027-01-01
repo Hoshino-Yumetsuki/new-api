@@ -29,8 +29,6 @@ tiktoken_cache
 .omc
 .omo
 
-electron/node_modules
-electron/dist
 /data/
 .gomodcache/
 .gocache-temp

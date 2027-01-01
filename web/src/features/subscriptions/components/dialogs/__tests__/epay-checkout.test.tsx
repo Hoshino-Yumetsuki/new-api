@@ -66,7 +66,13 @@ function renderCheckout() {
 }
 
 function stubNavigation() {
-  const location = { href: 'https://app.test/subscriptions' }
+  const location = {
+    href: 'https://app.test/subscriptions',
+    origin: 'https://app.test',
+    assign(url: string) {
+      this.href = url
+    },
+  }
   const fakeWindow = Object.create(window)
   Object.defineProperty(fakeWindow, 'location', {
     configurable: true,
@@ -88,24 +94,27 @@ async function clickPay() {
 }
 
 describe('subscription Epay checkout responses', () => {
-  test('navigates directly for a successful redirect response', async () => {
-    renderCheckout()
-    const location = stubNavigation()
-    mockPaymentResponse({
-      success: true,
-      message: 'success',
-      url: 'https://pay.example/qr',
-      redirect: true,
-    })
-    const submitForm = vi
-      .spyOn(HTMLFormElement.prototype, 'submit')
-      .mockImplementation(() => undefined)
+  test.each([{ redirect: true }, { data: {} }])(
+    'navigates directly for a hosted cashier response %j',
+    async (hostedCheckout) => {
+      renderCheckout()
+      const location = stubNavigation()
+      mockPaymentResponse({
+        success: true,
+        message: 'success',
+        url: 'https://pay.example/qr',
+        ...hostedCheckout,
+      })
+      const submitForm = vi
+        .spyOn(HTMLFormElement.prototype, 'submit')
+        .mockImplementation(() => undefined)
 
-    await clickPay()
+      await clickPay()
 
-    expect(location.href).toBe('https://pay.example/qr')
-    expect(submitForm).not.toHaveBeenCalled()
-  })
+      expect(location.href).toBe('https://pay.example/qr')
+      expect(submitForm).not.toHaveBeenCalled()
+    }
+  )
 
   test('keeps standard successful responses on the POST form path', async () => {
     renderCheckout()

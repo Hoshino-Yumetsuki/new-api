@@ -108,6 +108,9 @@ func TestResponsesUpstreamPolicy(t *testing.T) {
 	assert.False(t, useResponsesUpstream(info))
 	info.ChannelSetting.PreferResponses = true
 	assert.True(t, useResponsesUpstream(info), "channel takes precedence over disabled global policy")
+	info.RouteDisablesPassThrough = true
+	assert.False(t, useResponsesUpstream(info), "a translating route keeps its own protocol conversion")
+	info.RouteDisablesPassThrough = false
 	policy.Enabled = true
 	global.ChatCompletionsToResponsesPolicy = policy
 	info.ChannelId = 17

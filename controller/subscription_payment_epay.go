@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -107,7 +108,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		common.ApiErrorT(c, "Failed to create order")
 		return
 	}
-	uri, params, err := client.Purchase(&epay.PurchaseArgs{
+	uri, params, err := startEpayCheckout(c, client, &epay.PurchaseArgs{
 		Type:           upstreamType,
 		ServiceTradeNo: tradeNo,
 		Name:           fmt.Sprintf("SUB:%s", plan.Title),
@@ -115,26 +116,29 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		Device:         epay.PC,
 		NotifyUrl:      notifyUrl,
 		ReturnUrl:      returnUrl,
-	})
+	}, channel.UseMAPI)
 	if err != nil {
-		_ = model.ExpireSubscriptionOrder(tradeNo, order.PaymentProvider)
+		logger.LogError(c.Request.Context(), common.LogText("Epay subscription failed to start payment user_id=%d trade_no=%s payment_method=%s plan_id=%d error=%q", userId, tradeNo, req.PaymentMethod, plan.Id, err.Error()))
+		if !errors.Is(err, errEpayCreateOutcomeUncertain) {
+			_ = model.ExpireSubscriptionOrder(tradeNo, order.PaymentProvider)
+		}
 		common.ApiErrorT(c, "Failed to start payment")
 		return
 	}
-	if channel.UseMAPI {
-		cashierURL, err := requestEpayMAPI(c, client, params)
-		if err != nil {
-			// A failed response does not prove the gateway rejected the order; allow a later notify.
-			common.ApiErrorT(c, "Failed to start payment")
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"message": "success", "data": gin.H{}, "url": cashierURL, "redirect": true})
+	if len(params) == 0 {
+		c.JSON(http.StatusOK, gin.H{"message": "success", "data": params, "url": uri, "redirect": true})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "success", "data": params, "url": uri})
 }
 
 func SubscriptionEpayNotify(c *gin.Context) {
+	if !isEpayWebhookEnabled() {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+
 	var params map[string]string
 
 	if c.Request.Method == "POST" {
@@ -166,9 +170,8 @@ func SubscriptionEpayNotify(c *gin.Context) {
 		return
 	}
 	method := order.EffectivePaymentMethod()
-	actualMethod, validationErr := verifyEpayCallback(params, method, order.Money)
 	client := GetEpayClient(method)
-	if validationErr != nil || client == nil {
+	if client == nil {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}
@@ -177,21 +180,27 @@ func SubscriptionEpayNotify(c *gin.Context) {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}
-	if !epayCallbackPartnerMatches(client, params) {
+	if params["pid"] != client.Config.PartnerID {
 		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}
 
-	if verifyInfo.TradeStatus != epay.StatusTradeSuccess {
+	actualMethod, validationErr := validateEpayCallbackOrder(params, method, order.Money)
+	if validationErr != nil {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}
 
-	LockOrder(verifyInfo.ServiceTradeNo)
-	defer UnlockOrder(verifyInfo.ServiceTradeNo)
+	if params["trade_status"] != epay.StatusTradeSuccess {
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
 
-	if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, actualMethod); err != nil {
+	LockOrder(order.TradeNo)
+	defer UnlockOrder(order.TradeNo)
+
+	if err := model.CompleteSubscriptionOrder(order.TradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, actualMethod); err != nil {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}
@@ -202,6 +211,12 @@ func SubscriptionEpayNotify(c *gin.Context) {
 // SubscriptionEpayReturn handles browser return after payment.
 // It verifies the payload and completes the order, then redirects to console.
 func SubscriptionEpayReturn(c *gin.Context) {
+	if !isEpayWebhookEnabled() {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
+		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
+		return
+	}
+
 	var params map[string]string
 
 	if c.Request.Method == "POST" {
@@ -233,9 +248,8 @@ func SubscriptionEpayReturn(c *gin.Context) {
 		return
 	}
 	method := order.EffectivePaymentMethod()
-	actualMethod, validationErr := verifyEpayCallback(params, method, order.Money)
 	client := GetEpayClient(method)
-	if validationErr != nil || client == nil {
+	if client == nil {
 		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 		return
 	}
@@ -244,15 +258,20 @@ func SubscriptionEpayReturn(c *gin.Context) {
 		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 		return
 	}
-	if !epayCallbackPartnerMatches(client, params) {
+	if params["pid"] != client.Config.PartnerID {
 		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
 		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 		return
 	}
-	if verifyInfo.TradeStatus == epay.StatusTradeSuccess {
-		LockOrder(verifyInfo.ServiceTradeNo)
-		defer UnlockOrder(verifyInfo.ServiceTradeNo)
-		if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, actualMethod); err != nil {
+	actualMethod, validationErr := validateEpayCallbackOrder(params, method, order.Money)
+	if validationErr != nil {
+		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
+		return
+	}
+	if params["trade_status"] == epay.StatusTradeSuccess {
+		LockOrder(order.TradeNo)
+		defer UnlockOrder(order.TradeNo)
+		if err := model.CompleteSubscriptionOrder(order.TradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, actualMethod); err != nil {
 			c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 			return
 		}

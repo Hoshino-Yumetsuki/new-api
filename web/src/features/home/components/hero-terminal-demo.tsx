@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useState, useEffect, useRef, type ReactNode } from 'react'
 
+import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
 type AccentTone = 'emerald' | 'amber' | 'blue' | 'violet'
@@ -226,19 +227,20 @@ export function HeroTerminalDemo(props: HeroTerminalDemoProps) {
             const tone = ACCENT_CLASSES[item.accent]
             const isActive = index === activeIndex
             return (
-              <button
-                type='button'
+              <Button
                 key={item.id}
+                type='button'
+                variant='ghost'
                 onClick={() => handleSelect(index)}
                 className={cn(
-                  'relative -mb-px flex items-center gap-1.5 border-b-2 px-2 py-2 text-[10px] font-medium tracking-wide transition-colors sm:px-2.5 sm:text-[11px]',
+                  'relative -mb-px h-auto rounded-none border-0 border-b-2 px-2 py-2 text-[10px] tracking-wide transition-colors hover:bg-transparent sm:px-2.5 sm:text-[11px] dark:hover:bg-transparent',
                   isActive
                     ? `${tone.activeBorder} ${tone.activeText}`
                     : 'text-foreground/40 hover:text-foreground/70 border-transparent'
                 )}
               >
                 {item.label}
-              </button>
+              </Button>
             )
           })}
           <div className='ml-auto flex items-center gap-1.5 pr-1.5 sm:pr-2'>
@@ -344,7 +346,7 @@ function RequestBlock(props: { demo: ApiDemoConfig; transitioning: boolean }) {
           <Flag>-d</Flag> <StringText>&apos;{'{'}</StringText>
         </CodeLine>
         {demo.request.map((line) => (
-          <CodeLine key={`${demo.id}-request-${line}`} indent={4}>
+          <CodeLine key={line} indent={4}>
             {renderJsonLine(line)}
           </CodeLine>
         ))}
@@ -374,9 +376,7 @@ function ResponseBlock(props: { demo: ApiDemoConfig; transitioning: boolean }) {
         )}
       >
         {demo.response.map((line) => (
-          <CodeLine key={`${demo.id}-response-${line}`}>
-            {renderResponseLine(line, demo)}
-          </CodeLine>
+          <CodeLine key={line}>{renderResponseLine(line, demo)}</CodeLine>
         ))}
       </div>
     </div>
@@ -404,12 +404,8 @@ function renderResponseLine(line: string, demo: ApiDemoConfig): ReactNode {
 
   const segments: ReactNode[] = []
   let cursor = 0
-  const matches = [...line.matchAll(PLACEHOLDER_RE)]
-
-  if (matches.length === 0) return tokenize(line)
-
-  matches.forEach((match) => {
-    const start = match.index ?? 0
+  for (const match of line.matchAll(PLACEHOLDER_RE)) {
+    const start = match.index
     if (start > cursor) {
       segments.push(
         <span key={`pre-${start}`}>{tokenize(line.slice(cursor, start))}</span>
@@ -418,30 +414,27 @@ function renderResponseLine(line: string, demo: ApiDemoConfig): ReactNode {
     const placeholder = match[0]
     if (placeholder === '<text>') {
       segments.push(
-        <Accent key={`ph-${start}`} accent={demo.accent}>
+        <Accent key={start} accent={demo.accent}>
           {`"${truncateResponse(demo)}"`}
         </Accent>
       )
     } else if (placeholder === '<tokens>') {
-      segments.push(<NumberText key={`ph-${start}`}>{demo.tokens}</NumberText>)
+      segments.push(<NumberText key={start}>{demo.tokens}</NumberText>)
     } else if (placeholder === '<in>') {
       segments.push(
-        <NumberText key={`ph-${start}`}>
-          {Math.floor(demo.tokens * 0.4)}
-        </NumberText>
+        <NumberText key={start}>{Math.floor(demo.tokens * 0.4)}</NumberText>
       )
     } else if (placeholder === '<out>') {
       segments.push(
-        <NumberText key={`ph-${start}`}>
-          {Math.ceil(demo.tokens * 0.6)}
-        </NumberText>
+        <NumberText key={start}>{Math.ceil(demo.tokens * 0.6)}</NumberText>
       )
     } else {
-      segments.push(<Muted key={`ph-${start}`}>{placeholder}</Muted>)
+      segments.push(<Muted key={start}>{placeholder}</Muted>)
     }
     cursor = start + placeholder.length
-  })
+  }
 
+  if (cursor === 0) return tokenize(line)
   if (cursor < line.length) {
     segments.push(<span key='tail'>{tokenize(line.slice(cursor))}</span>)
   }
@@ -463,25 +456,21 @@ function tokenize(input: string): ReactNode {
   // Split string into "..." string runs and the rest, then color keys/punct.
   const segments: ReactNode[] = []
   let cursor = 0
-  const matches = [...input.matchAll(STRING_RE)]
-
-  matches.forEach((match) => {
-    const start = match.index ?? 0
+  for (const match of input.matchAll(STRING_RE)) {
+    const start = match.index
     if (start > cursor) {
-      segments.push(
-        <Muted key={`m-${start}`}>{input.slice(cursor, start)}</Muted>
-      )
+      segments.push(<Muted key={cursor}>{input.slice(cursor, start)}</Muted>)
     }
     const text = match[0]
     const after = input.slice(start + text.length).trimStart()
     const isKey = after.startsWith(':')
     if (isKey) {
-      segments.push(<Key key={`k-${start}`}>{text}</Key>)
+      segments.push(<Key key={start}>{text}</Key>)
     } else {
-      segments.push(<StringText key={`s-${start}`}>{text}</StringText>)
+      segments.push(<StringText key={start}>{text}</StringText>)
     }
     cursor = start + text.length
-  })
+  }
 
   if (cursor < input.length) {
     segments.push(<Muted key='tail'>{input.slice(cursor)}</Muted>)

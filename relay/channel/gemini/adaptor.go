@@ -66,7 +66,7 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 }
 
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
-	if !strings.HasPrefix(info.UpstreamModelName, "imagen") {
+	if !strings.HasPrefix(strings.TrimPrefix(info.UpstreamModelName, "models/"), "imagen") {
 		return nil, errors.New("not supported model for image generation, only imagen models are supported")
 	}
 
@@ -166,19 +166,27 @@ func isEmbeddingRequest(info *relaycommon.RelayInfo) bool {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	embedding := isEmbeddingRequest(info)
+	model := info.UpstreamModelName
+	if !embedding {
+		model = strings.TrimPrefix(model, "models/")
+	}
+	encodedModel, ok := common.EncodeModelPath(model)
+	if !ok {
+		return "", errors.New("invalid upstream model name")
+	}
 	version := model_setting.GetGeminiVersionSetting(info.UpstreamModelName)
 
-	if isEmbeddingRequest(info) {
+	if embedding {
 		action := "embedContent"
 		if info.IsGeminiBatchEmbedding {
 			action = "batchEmbedContents"
 		}
-		return fmt.Sprintf("%s/%s/models/%s:%s", info.ChannelBaseUrl, version, info.UpstreamModelName, action), nil
+		return fmt.Sprintf("%s/%s/models/%s:%s", info.ChannelBaseUrl, version, encodedModel, action), nil
 	}
 
-	model := strings.TrimPrefix(info.UpstreamModelName, "models/")
 	if strings.HasPrefix(model, "imagen") {
-		return fmt.Sprintf("%s/%s/models/%s:predict", info.ChannelBaseUrl, version, model), nil
+		return fmt.Sprintf("%s/%s/models/%s:predict", info.ChannelBaseUrl, version, encodedModel), nil
 	}
 	action := "generateContent"
 	if info.IsStream {
@@ -187,7 +195,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			info.DisablePing = true
 		}
 	}
-	return fmt.Sprintf("%s/%s/models/%s:%s", info.ChannelBaseUrl, version, model, action), nil
+	return fmt.Sprintf("%s/%s/models/%s:%s", info.ChannelBaseUrl, version, encodedModel, action), nil
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
@@ -308,7 +316,7 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		}
 	}
 
-	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+	if strings.HasPrefix(strings.TrimPrefix(info.UpstreamModelName, "models/"), "imagen") {
 		return GeminiImageHandler(c, info, resp)
 	}
 

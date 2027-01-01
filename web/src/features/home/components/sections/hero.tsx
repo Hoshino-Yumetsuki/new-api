@@ -17,12 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
-import { ArrowRight, BookOpen, Check, Copy } from 'lucide-react'
+import { ArrowRight, BookOpen } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
-import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 
 import { HeroTerminalDemo } from '../hero-terminal-demo'
 
@@ -46,7 +46,6 @@ const ENDPOINT_CYCLE_INTERVAL = 3200
 
 export function Hero(props: HeroProps) {
   const { t } = useTranslation()
-  const { copiedText, copyToClipboard } = useCopyToClipboard()
   const [endpointIndex, setEndpointIndex] = useState(0)
   const baseUrl =
     props.serverAddress.replace(/\/+$/, '').replace(/\/v1$/, '') ||
@@ -77,7 +76,6 @@ export function Hero(props: HeroProps) {
     primaryPath = '/sign-up'
     primaryLabel = t('Create account')
   }
-  const copied = copiedText === baseUrl
 
   return (
     <section
@@ -146,25 +144,13 @@ export function Hero(props: HeroProps) {
                   {endpointPath}
                 </span>
               </code>
-              <Button
-                type='button'
-                variant='ghost'
-                size='icon'
-                className='editorial-endpoint-copy size-9 shrink-0'
-                aria-label={
-                  copied ? t('Copied to clipboard') : t('Copy API base URL')
-                }
-                title={
-                  copied ? t('Copied to clipboard') : t('Copy API base URL')
-                }
-                onClick={() => void copyToClipboard(baseUrl)}
-              >
-                {copied ? (
-                  <Check aria-hidden='true' className='text-success size-4' />
-                ) : (
-                  <Copy aria-hidden='true' className='size-4' />
-                )}
-              </Button>
+              <CopyButton
+                value={baseUrl}
+                notify
+                className='editorial-endpoint-copy size-9'
+                tooltip={t('Copy API base URL')}
+                successTooltip={t('Copied to clipboard')}
+              />
             </div>
           </div>
 

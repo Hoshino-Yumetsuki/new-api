@@ -30,6 +30,7 @@ import { parseEpayChannels, type EpayChannel } from './epay-channels'
 type EpayChannelsEditorProps = {
   value: string
   onChange: (value: string) => void
+  defaultUsesRSA?: boolean
   disabled?: boolean
   error?: string
 }
@@ -142,18 +143,20 @@ export function EpayChannelsEditor(props: EpayChannelsEditorProps) {
               />
             </div>
           </div>
-          <SettingsSwitchField
-            controlId={`${id}-${index}-use-mapi`}
-            checked={channel.use_mapi ?? false}
-            onCheckedChange={(checked) =>
-              updateChannel(index, 'use_mapi', checked)
-            }
-            label={t('Use mapi cashier')}
-            description={t(
-              'Enable mapi cashier for all payment types on this channel; top-up and subscription requests navigate directly to the returned qrcode cashier URL. Disable to keep the standard flow.'
-            )}
-            disabled={props.disabled}
-          />
+          {!(channel.name === 'default' && props.defaultUsesRSA) && (
+            <SettingsSwitchField
+              controlId={`${id}-${index}-use-mapi`}
+              checked={channel.use_mapi ?? false}
+              onCheckedChange={(checked) =>
+                updateChannel(index, 'use_mapi', checked)
+              }
+              label={t('Use mapi cashier')}
+              description={t(
+                'Enable mapi cashier for all payment types on this channel; top-up and subscription requests navigate directly to the returned qrcode cashier URL. Disable to keep the standard flow.'
+              )}
+              disabled={props.disabled}
+            />
+          )}
 
           <Button
             type='button'

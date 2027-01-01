@@ -153,16 +153,14 @@ export function usePayment() {
           return true
         }
 
-        // Hosted cashiers provide a direct URL instead of form params.
-        if (!isStripe) {
-          const url = 'url' in response ? response.url : undefined
-          if (url && 'redirect' in response && response.redirect === true) {
-            window.location.href = url
-            return true
-          }
-
-          if (url && response.data) {
-            submitPaymentForm(url, response.data)
+        if (!isStripe && 'url' in response && response.url) {
+          const redirect = 'redirect' in response && response.redirect === true
+          const params = redirect ? {} : response.data
+          if (params) {
+            if (!submitPaymentForm(response.url, params)) {
+              toast.error(i18next.t('Payment request failed'))
+              return false
+            }
             toast.success(i18next.t('Redirecting to payment page...'))
             return true
           }

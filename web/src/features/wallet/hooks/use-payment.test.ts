@@ -58,7 +58,13 @@ describe('payment amount routing', () => {
 
 describe('Epay checkout responses', () => {
   function stubNavigation() {
-    const location = { href: 'https://app.test/wallet' }
+    const location = {
+      href: 'https://app.test/wallet',
+      origin: 'https://app.test',
+      assign(url: string) {
+        this.href = url
+      },
+    }
     const fakeWindow = Object.create(window)
     Object.defineProperty(fakeWindow, 'location', {
       configurable: true,
@@ -72,33 +78,36 @@ describe('Epay checkout responses', () => {
     return vi.spyOn(api, 'post').mockResolvedValue({ data: response })
   }
 
-  test('navigates directly for a successful redirect response', async () => {
-    const url = 'https://pay.example/qr'
-    const post = mockPaymentResponse({
-      message: 'success',
-      url,
-      redirect: true,
-    })
-    const { result } = renderHook(() => usePayment())
-    const location = stubNavigation()
-    const submitForm = vi
-      .spyOn(HTMLFormElement.prototype, 'submit')
-      .mockImplementation(() => undefined)
+  test.each([{ redirect: true }, { data: {} }])(
+    'navigates directly for a hosted cashier response %j',
+    async (hostedCheckout) => {
+      const url = 'https://pay.example/qr'
+      const post = mockPaymentResponse({
+        message: 'success',
+        url,
+        ...hostedCheckout,
+      })
+      const { result } = renderHook(() => usePayment())
+      const location = stubNavigation()
+      const submitForm = vi
+        .spyOn(HTMLFormElement.prototype, 'submit')
+        .mockImplementation(() => undefined)
 
-    let processed = false
-    await act(async () => {
-      processed = await result.current.processPayment(20, 'epay.alipay')
-    })
+      let processed = false
+      await act(async () => {
+        processed = await result.current.processPayment(20, 'epay.alipay')
+      })
 
-    expect(processed).toBe(true)
-    expect(post).toHaveBeenCalledWith(
-      '/api/user/pay',
-      { amount: 20, payment_method: 'epay.alipay' },
-      expect.anything()
-    )
-    expect(location.href).toBe(url)
-    expect(submitForm).not.toHaveBeenCalled()
-  })
+      expect(processed).toBe(true)
+      expect(post).toHaveBeenCalledWith(
+        '/api/user/pay',
+        { amount: 20, payment_method: 'epay.alipay' },
+        expect.anything()
+      )
+      expect(location.href).toBe(url)
+      expect(submitForm).not.toHaveBeenCalled()
+    }
+  )
 
   test('keeps standard successful responses on the POST form path', async () => {
     const url = 'https://pay.example/submit.php'

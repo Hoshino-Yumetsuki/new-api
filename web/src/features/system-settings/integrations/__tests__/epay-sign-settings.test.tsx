@@ -126,6 +126,7 @@ describe('Epay signature type', () => {
       'type',
       'password'
     )
+    expect(screen.getByRole('switch', { name: 'Use mapi cashier' })).toBeVisible()
     expect(
       screen.queryByLabelText('Merchant private key')
     ).not.toBeInTheDocument()
@@ -134,6 +135,9 @@ describe('Epay signature type', () => {
     await user.click(screen.getByRole('option', { name: 'RSA' }))
 
     expect(screen.getByLabelText('Epay secret key')).toBeVisible()
+    expect(
+      screen.queryByRole('switch', { name: 'Use mapi cashier' })
+    ).not.toBeInTheDocument()
     expect(screen.getByLabelText('Merchant private key')).toHaveAttribute(
       'type',
       'password'
@@ -230,6 +234,41 @@ describe('Epay signature type', () => {
       },
       { key: 'payment_setting.epay_sign_type', value: 'RSA' },
     ])
+  })
+
+  it('tests the default RSA channel before saving, even when a named channel comes first', async () => {
+    const probe = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true },
+    })
+    const user = await openEpayTab({
+      EpaySignType: 'RSA',
+      EpayPlatformPublicKey: 'public',
+      PayMethods: JSON.stringify([
+        { type: 'Other.wxpay' },
+        { type: 'default.alipay.native', min_topup: '5' },
+      ]),
+    })
+    const getSave = () =>
+      screen.getByRole('button', { name: 'Save all settings' })
+    expect(getSave()).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Test payment link' }))
+
+    await waitFor(() => expect(getSave()).toBeEnabled())
+    expect(probe).toHaveBeenCalledWith(
+      '/api/option/epay/probe',
+      expect.objectContaining({
+        pay_address: 'https://pay.example.com',
+        epay_id: '1001',
+        payment_method: 'alipay.native',
+        min_topup: 5,
+      })
+    )
+    await user.type(
+      screen.getByRole('textbox', { name: 'Platform public key' }),
+      'changed'
+    )
+    expect(getSave()).toBeDisabled()
   })
 
   it('keeps saved RSA keys when switching back to MD5 with blank key fields', async () => {

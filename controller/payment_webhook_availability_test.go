@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -419,6 +420,8 @@ func TestEpayRSAModeSignsOrdersAndVerifiesCallbacks(t *testing.T) {
 	unsigned := maps.Clone(paid)
 	delete(unsigned, "sign")
 
+	// Skipping verification of create responses cannot relax callback verification.
+	paymentSetting.EpaySkipCreateResponseVerify = true
 	assertEpayCallbacksVerifyBeforeSettlement(t, []epayCallbackCase{
 		{name: "valid pending signed by platform", params: pending, validPending: true},
 		{name: "tampered amount", params: tampered},
@@ -675,6 +678,301 @@ func TestStripePaidWebhookRetries(t *testing.T) {
 			require.NoError(t, db.First(&order, order.Id).Error)
 			assert.Equal(t, tc.target, order.Status)
 			assert.Equal(t, http.StatusOK, deliver(tc.event, tc.event, "unpaid", true))
+		})
+	}
+}
+
+func TestEpayRSAModeCreatesOrdersServerSide(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupEpayCallbackTest(t)
+
+	operation_setting.GetPaymentSetting().EpaySkipCreateResponseVerify = false
+	oldPrice, oldMin, oldQuota := operation_setting.Price, operation_setting.MinTopUp, common.QuotaPerUnit
+	oldDiscounts := operation_setting.GetPaymentSetting().AmountDiscount
+	oldRatio := common.TopupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		operation_setting.Price, operation_setting.MinTopUp, common.QuotaPerUnit = oldPrice, oldMin, oldQuota
+		operation_setting.GetPaymentSetting().AmountDiscount = oldDiscounts
+		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldRatio))
+	})
+	operation_setting.Price = 1
+	operation_setting.MinTopUp = 1
+	common.QuotaPerUnit = 500000
+	operation_setting.GetPaymentSetting().AmountDiscount = nil
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1}`))
+
+	merchantPriv, merchantPub := newEpayRSAKeyPairForTest(t)
+	platformPriv, platformPub := newEpayRSAKeyPairForTest(t)
+	paymentSetting := operation_setting.GetPaymentSetting()
+	paymentSetting.EpaySignType = operation_setting.EpaySignTypeRSA
+	paymentSetting.EpayMerchantPrivateKey = merchantPriv
+	paymentSetting.EpayPlatformPublicKey = platformPub
+
+	platformClient, err := epay.NewClient(&epay.Config{
+		PartnerID:          "epay_id",
+		SignType:           epay.SignTypeRSA,
+		MerchantPrivateKey: platformPriv,
+		PlatformPublicKey:  merchantPub,
+	}, "https://pay.example.com")
+	require.NoError(t, err)
+
+	mode := "ok"
+	var requestCount int
+	var seenPath string
+	var seenForm map[string]string
+	const expectedJumpURL = "https://pay.example.com/pay/submit/202612310001/?from=epay"
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		seenPath = r.URL.Path
+		if mode == "redirect" {
+			http.Redirect(w, r, "https://attacker.example/api/pay/refund", http.StatusTemporaryRedirect)
+			return
+		}
+		if mode == "drop" {
+			if hijacker, ok := w.(http.Hijacker); ok {
+				conn, _, hErr := hijacker.Hijack()
+				if hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			return
+		}
+		require.NoError(t, r.ParseForm())
+		seenForm = make(map[string]string, len(r.PostForm))
+		for key := range r.PostForm {
+			seenForm[key] = r.PostForm.Get(key)
+		}
+		verified, vErr := platformClient.Verify(seenForm)
+		require.NoError(t, vErr)
+		require.True(t, verified.VerifyStatus)
+		assert.Equal(t, "jump", seenForm["method"])
+		assert.NotEmpty(t, seenForm["clientip"])
+
+		respFields := map[string]string{
+			"code":     "0",
+			"trade_no": "202612310001",
+			"pay_type": "jump",
+			"pay_info": expectedJumpURL,
+		}
+		switch mode {
+		case "bad_code":
+			respFields["code"] = "-1"
+			respFields["msg"] = "gateway rejected"
+		case "bad_pay_type":
+			respFields["pay_type"] = "qrcode"
+		case "bad_url":
+			respFields["pay_info"] = "javascript:alert(1)"
+		}
+
+		signer := platformClient
+		if mode == "bad_pid" {
+			signer, err = epay.NewClient(&epay.Config{
+				PartnerID:          "9999",
+				SignType:           epay.SignTypeRSA,
+				MerchantPrivateKey: platformPriv,
+				PlatformPublicKey:  merchantPub,
+			}, "https://pay.example.com")
+			require.NoError(t, err)
+		}
+		signed, sErr := signer.SignParams(respFields)
+		require.NoError(t, sErr)
+		if mode == "bad_sig" {
+			signed["sign"] = "invalid-signature"
+		}
+		if mode == "missing_sig" {
+			delete(signed, "sign")
+		}
+		payload, mErr := common.Marshal(signed)
+		require.NoError(t, mErr)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+	}))
+	defer gateway.Close()
+	// A migrated MAPI flag on the default channel must not bypass RSA checkout.
+	paymentSetting.EpayChannels[0].PayAddress = gateway.URL
+	paymentSetting.EpayChannels[0].UseMAPI = true
+
+	db := model.DB
+	user := model.User{Username: "epay_rsa_user", Group: "default", AffCode: "rsa-user", Quota: 0}
+	require.NoError(t, db.Create(&user).Error)
+	plan := model.SubscriptionPlan{Title: "Pro", PriceAmount: 19.9, Enabled: true, DurationUnit: "month", DurationValue: 1, TotalAmount: 1000}
+	require.NoError(t, db.Create(&plan).Error)
+	_ = model.PurgeSubscriptionPlanCache()
+
+	callTopUp := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", user.Id)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", strings.NewReader(`{"amount":2,"payment_method":"alipay"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.RemoteAddr = "203.0.113.10:12345"
+		RequestEpay(c)
+		return rec
+	}
+	callSubscription := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", user.Id)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/subscription/epay/pay", strings.NewReader(fmt.Sprintf(`{"plan_id":%d,"payment_method":"alipay"}`, plan.Id)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.RemoteAddr = "203.0.113.11:12345"
+		SubscriptionRequestEpay(c)
+		return rec
+	}
+
+	var payResp struct {
+		Message  string            `json:"message"`
+		URL      string            `json:"url"`
+		Data     map[string]string `json:"data"`
+		Redirect bool              `json:"redirect"`
+	}
+
+	// Wallet top-up RSA checkout returns only the verified jump URL and empty params.
+	rec := callTopUp()
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, epayRSACreatePath, seenPath)
+	assert.Equal(t, "203.0.113.10", seenForm["clientip"])
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &payResp))
+	assert.Equal(t, "success", payResp.Message)
+	assert.Equal(t, expectedJumpURL, payResp.URL)
+	assert.Empty(t, payResp.Data)
+	assert.True(t, payResp.Redirect)
+	assert.Equal(t, "alipay", seenForm["type"])
+	var latestTopUp model.TopUp
+	require.NoError(t, db.Last(&latestTopUp).Error)
+	assert.Equal(t, common.TopUpStatusPending, latestTopUp.Status)
+
+	// Subscription RSA checkout enforces the same server-side creation invariant.
+	rec = callSubscription()
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, epayRSACreatePath, seenPath)
+	assert.Equal(t, "203.0.113.11", seenForm["clientip"])
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &payResp))
+	assert.Equal(t, "success", payResp.Message)
+	assert.Equal(t, expectedJumpURL, payResp.URL)
+	assert.Empty(t, payResp.Data)
+	assert.True(t, payResp.Redirect)
+	assert.Equal(t, "alipay", seenForm["type"])
+	var latestSub model.SubscriptionOrder
+	require.NoError(t, db.Last(&latestSub).Error)
+	assert.Equal(t, common.TopUpStatusPending, latestSub.Status)
+
+	// Definite gateway failures mark top-up orders failed and subscription orders expired.
+	for _, failMode := range []string{"bad_sig", "missing_sig", "bad_code", "bad_pay_type", "bad_url", "bad_pid", "redirect"} {
+		t.Run("definite_failure/"+failMode, func(t *testing.T) {
+			mode = failMode
+			rec := callTopUp()
+			assert.Contains(t, rec.Body.String(), `"message":"error"`)
+			var failedTopUp model.TopUp
+			require.NoError(t, db.Last(&failedTopUp).Error)
+			assert.Equal(t, common.TopUpStatusFailed, failedTopUp.Status)
+
+			rec = callSubscription()
+			assert.Contains(t, rec.Body.String(), `"success":false`)
+			var expiredSub model.SubscriptionOrder
+			require.NoError(t, db.Last(&expiredSub).Error)
+			assert.Equal(t, common.TopUpStatusExpired, expiredSub.Status)
+		})
+	}
+
+	mode = "missing_sig"
+	paymentSetting.EpaySkipCreateResponseVerify = true
+	rec = callTopUp()
+	var unsignedResponse struct {
+		Message string `json:"message"`
+		URL     string `json:"url"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &unsignedResponse))
+	assert.Equal(t, "success", unsignedResponse.Message)
+	assert.Equal(t, expectedJumpURL, unsignedResponse.URL)
+	paymentSetting.EpaySkipCreateResponseVerify = false
+
+	// Uncertain transport failures keep orders pending for reconciliation.
+	mode = "drop"
+	rec = callTopUp()
+	assert.Contains(t, rec.Body.String(), `"message":"error"`)
+	var droppedTopUp model.TopUp
+	require.NoError(t, db.Last(&droppedTopUp).Error)
+	assert.Equal(t, common.TopUpStatusPending, droppedTopUp.Status)
+
+	rec = callSubscription()
+	assert.Contains(t, rec.Body.String(), `"success":false`)
+	var droppedSub model.SubscriptionOrder
+	require.NoError(t, db.Last(&droppedSub).Error)
+	assert.Equal(t, common.TopUpStatusPending, droppedSub.Status)
+
+	// RequestEpay must refuse to call the remote gateway when compliance or Epay config is disabled.
+	mode = "ok"
+	beforeCount := requestCount
+	paymentSetting.ComplianceConfirmed = false
+	rec = callTopUp()
+	assert.Contains(t, rec.Body.String(), `"message":"error"`)
+	assert.Equal(t, beforeCount, requestCount)
+
+	paymentSetting.ComplianceConfirmed = true
+	operation_setting.PayMethods = nil
+	rec = callTopUp()
+	assert.Contains(t, rec.Body.String(), `"message":"error"`)
+	assert.Equal(t, beforeCount, requestCount)
+}
+
+func TestEpayCallbacksRejectedWhenDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupEpayCallbackTest(t)
+
+	merchantPriv, merchantPub := newEpayRSAKeyPairForTest(t)
+	platformPriv, platformPub := newEpayRSAKeyPairForTest(t)
+	paymentSetting := operation_setting.GetPaymentSetting()
+	paymentSetting.EpaySignType = operation_setting.EpaySignTypeRSA
+	paymentSetting.EpayMerchantPrivateKey = merchantPriv
+	paymentSetting.EpayPlatformPublicKey = platformPub
+
+	platformClient, err := epay.NewClient(&epay.Config{
+		PartnerID:          "epay_id",
+		SignType:           epay.SignTypeRSA,
+		MerchantPrivateKey: platformPriv,
+		PlatformPublicKey:  merchantPub,
+	}, "https://pay.example.com")
+	require.NoError(t, err)
+	validPaid, err := platformClient.SignParams(map[string]string{
+		"type":         "alipay",
+		"trade_no":     "G202612310001",
+		"out_trade_no": "order",
+		"name":         "SUB:Callback plan",
+		"money":        "1.00",
+		"trade_status": epay.StatusTradeSuccess,
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name    string
+		disable func()
+	}{
+		{
+			name: "channel credentials removed",
+			disable: func() {
+				paymentSetting.ComplianceConfirmed = true
+				paymentSetting.EpayChannels[0].EpayId = ""
+			},
+		},
+		{
+			name: "compliance unconfirmed",
+			disable: func() {
+				paymentSetting.EpayChannels[0].EpayId = "epay_id"
+				paymentSetting.ComplianceConfirmed = false
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.disable()
+			require.False(t, isEpayWebhookEnabled())
+			assertEpayCallbacksVerifyBeforeSettlement(t, []epayCallbackCase{
+				{name: "valid paid callback rejected while disabled", params: validPaid, validPending: false},
+			})
 		})
 	}
 }

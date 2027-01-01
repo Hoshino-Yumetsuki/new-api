@@ -51,7 +51,8 @@ func TestGeminiChatGenerationConfigPreservesExplicitZeroValuesCamelCase(t *testi
 func TestGeminiChatGenerationConfigPreservesExplicitZeroValuesSnakeCase(t *testing.T) {
 	raw := []byte(`{
 		"contents":[{"role":"user","parts":[{"text":"hello"}]}],
-		"generationConfig":{
+		"cache_control":{"mode":"AUTO"},
+		"generation_config":{
 			"top_p":0,
 			"top_k":0,
 			"max_output_tokens":0,
@@ -86,4 +87,5 @@ func TestGeminiChatGenerationConfigPreservesExplicitZeroValuesSnakeCase(t *testi
 	assert.Equal(t, float64(0), generationConfig["candidateCount"])
 	assert.Equal(t, float64(0), generationConfig["seed"])
 	assert.Equal(t, false, generationConfig["responseLogprobs"])
+	assert.Equal(t, map[string]any{"mode": "AUTO"}, out["cacheControl"])
 }

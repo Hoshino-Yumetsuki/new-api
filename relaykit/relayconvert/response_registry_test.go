@@ -231,6 +231,25 @@ func TestConvertResponseDirectAndMultiHopConverters(t *testing.T) {
 	assert.Equal(t, 11, toGemini.Usage.TotalTokens)
 }
 
+func TestConvertResponsePreservesClaudeToolInputNumbers(t *testing.T) {
+	const arguments = `{"ids":[9007199254740993,-9007199254740993,0.1234567890123456789]}`
+	encoded, err := kitutil.Marshal(arguments)
+	require.NoError(t, err)
+	result, err := ConvertResponse(nil, nil, types.RelayFormatClaude, &dto.OpenAIResponsesResponse{
+		Model: "gpt-test", Status: []byte(`"completed"`),
+		Output: []dto.ResponsesOutput{{
+			Type: "function_call", ID: "fc_1", CallId: "call_1", Name: "lookup",
+			Status: "completed", Arguments: encoded,
+		}},
+	})
+	require.NoError(t, err)
+	response := result.Value.(*dto.ClaudeResponse)
+	require.Len(t, response.Content, 1)
+	input, err := kitutil.Marshal(response.Content[0].Input)
+	require.NoError(t, err)
+	assert.Equal(t, arguments, string(input))
+}
+
 func TestConvertResponsePreservesInterleavedResponsesBlocksForClaude(t *testing.T) {
 	responses := &dto.OpenAIResponsesResponse{
 		ID:     "resp_1",
