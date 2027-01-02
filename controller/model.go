@@ -219,6 +219,7 @@ type codexModel struct {
 	ExperimentalSupportedTools        []string              `json:"experimental_supported_tools"`
 	InputModalities                   []string              `json:"input_modalities"`
 	ContextWindow                     int64                 `json:"context_window,omitempty"`
+	MaxContextWindow                  int64                 `json:"max_context_window,omitempty"`
 }
 
 type codexReasoningLevel struct {
@@ -404,12 +405,10 @@ func ListModels(c *gin.Context, modelType int) {
 					entry.DisplayName = capability.Name
 				}
 				entry.Description = capability.Description
-				entry.ContextWindow = max(capability.Limit.Context, 0)
-				if capability.Limit.Input > 0 {
-					entry.ContextWindow = capability.Limit.Input
-					if capability.Limit.Context > 0 {
-						entry.ContextWindow = min(entry.ContextWindow, capability.Limit.Context)
-					}
+				limits := capability.Limit
+				entry.MaxContextWindow = max(limits.Context, limits.Input, 0)
+				if limits.Context > 0 && limits.Input > 0 {
+					entry.MaxContextWindow = min(limits.Context, limits.Input)
 				}
 				if !capability.Capabilities.Tools.Supported {
 					entry.ShellType = "disabled"
@@ -418,6 +417,10 @@ func ListModels(c *gin.Context, modelType int) {
 					entry.InputModalities = capability.Modalities.Input
 				}
 				entry.setReasoningLevels(capability)
+			}
+			entry.ContextWindow = entry.MaxContextWindow
+			if limit := helper.ModelContextTierLimit(modelName); limit > 0 && (entry.MaxContextWindow == 0 || limit < entry.MaxContextWindow) {
+				entry.ContextWindow = limit
 			}
 			models = append(models, entry)
 		}

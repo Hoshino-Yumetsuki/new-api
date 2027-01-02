@@ -281,6 +281,16 @@ func HasModelBillingConfig(modelName string) bool {
 	return billing_setting.CurrentPrice(resolveBillingModelName(modelName), "").Ordinary()
 }
 
+// ModelContextTierLimit returns the first context tier of the model's active price.
+func ModelContextTierLimit(modelName string) int64 {
+	name := resolveBillingModelName(modelName)
+	if billing_setting.GetBillingMode(name) != billing_setting.BillingModeTieredExpr {
+		return 0
+	}
+	expression, _ := billing_setting.GetBillingExpr(name)
+	return billingexpr.FirstContextTierLimit(expression)
+}
+
 // HasPriceOrRatioEntry reports whether name has a configured price, ratio, or
 // tiered billing-mode entry after a single wildcard normalization. Self-use
 // fallback does not count as a configured ratio.

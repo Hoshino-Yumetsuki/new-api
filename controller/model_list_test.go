@@ -855,6 +855,23 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.Token{}))
 	require.NoError(t, i18n.Init())
 	withSelfUseModeEnabled(t)
+	withTieredBillingConfig(t, map[string]string{
+		"gpt-6.2-astra":        "tiered_expr",
+		"gpt-6.3-astra":        "tiered_expr",
+		"openai/gpt-6.3-astra": "ratio",
+		"canonical-only":       "tiered_expr",
+		"health-deployment":    "tiered_expr",
+		"explicit-mode":        "tiered_expr",
+		"zz-plain-chat":        "tiered_expr",
+	}, map[string]string{
+		"gpt-6.2-astra":        `len >= 200000 ? tier("long", p * 2) : tier("short", p)`,
+		"gpt-6.3-astra":        `len <= 192000 ? tier("short", p) : tier("long", p * 2)`,
+		"openai/gpt-6.3-astra": `len <= 16000 ? tier("short", p) : tier("long", p * 2)`,
+		"canonical-only":       `len < 32000 ? tier("short", p) : tier("long", p * 2)`,
+		"health-deployment":    `v1:(len <= 64000 ? tier("short", p) : len <= 128000 ? tier("mid", p * 2) : tier("long", p * 3)) * (param("fast") == true ? 2 : 1)`,
+		"explicit-mode":        `len >= 128000 ? tier("long", p * 3) : len > 32000 ? tier("mid", p * 2) : tier("short", p)`,
+		"zz-plain-chat":        `p <= 1000 ? tier("base", p) : tier("other", p * 2)`,
+	})
 	originalCatalog := modelsDevCatalog
 	modelsDevCatalog = &modelsDevCapabilityCache{}
 	t.Cleanup(func() {
@@ -884,9 +901,13 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 				}},
 				"openai":{"models":{
 					"gpt-5.2-codex":{"id":"gpt-5.2-codex","canonical_id":"openai/gpt-5.2-codex","name":"GPT-5.2 Codex","description":"Coding model","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh"]},"tools":{"supported":true}},"modalities":{"input":["text","image/png","image/jpeg","application/pdf"]},"limit":{"context":400000,"input":272000}},
-					"gpt-6.2-astra":{"id":"gpt-6.2-astra","canonical_id":"openai/gpt-6.2-astra","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},"api":{"chat-completions":{"capabilities":{"reasoning":{"supported":true,"effort":["disabled"]}}}}},
-					"gpt-6.3-astra":{"id":"gpt-6.3-astra","canonical_id":"openai/gpt-6.3-astra","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},"api":{"responses":{"capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max","disabled"]}}}}},
-					"health-deployment":{"id":"health-deployment","canonical_id":"openai/gpt-6.3-astra-healthcare","capabilities":{"reasoning":{"supported":true,"effort":["medium"]}},"api":{"responses":{"capabilities":{"reasoning":{"supported":true,"effort":["high","disabled"]}}}}},
+					"gpt-6.2-astra":{"id":"gpt-6.2-astra","canonical_id":"openai/gpt-6.2-astra","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},"api":{"chat-completions":{"capabilities":{"reasoning":{"supported":true,"effort":["disabled"]}}}},
+						"limit":{"context":400000,"input":500000}},
+					"gpt-6.3-astra":{"id":"gpt-6.3-astra","canonical_id":"openai/gpt-6.3-astra","capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},"api":{"responses":{"capabilities":{"reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max","disabled"]}}}},
+						"limit":{"context":1050000,"input":922000,"output":128000},
+						"cost":{"text":{"input":{"price":8,"overrides":[{"when":{"context":{"gt":272000}},"price":16}]}}}},
+					"health-deployment":{"id":"health-deployment","canonical_id":"openai/gpt-6.3-astra-healthcare","capabilities":{"reasoning":{"supported":true,"effort":["medium"]}},"api":{"responses":{"capabilities":{"reasoning":{"supported":true,"effort":["high","disabled"]}}}},
+						"limit":{"context":256000}},
 					"explicit-mode":{"id":"explicit-mode","capabilities":{"reasoning":{"supported":true,"effort":["disabled","persistent","high","persistent"]}}},
 					"zz-plain-chat":{"id":"zz-plain-chat","name":"Plain Chat","capabilities":{"reasoning":{"supported":false},"tools":{"supported":false}},"modalities":{"input":["text"]},"limit":{"context":8192}}
 				}}
@@ -1039,31 +1060,50 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 					assert.Equal(t, "Coding model", item["description"])
 					assert.Equal(t, "medium", item["default_reasoning_level"])
 					assert.Equal(t, float64(272000), item["context_window"])
+					assert.Equal(t, float64(272000), item["max_context_window"])
 					assert.Equal(t, []any{"text", "image"}, item["input_modalities"])
 					assert.Equal(t, "unified_exec", item["shell_type"])
 					assert.Equal(t, []any{"low", "medium", "high", "xhigh"}, efforts)
 				case "gpt-6.2-astra":
+					assert.Equal(t, float64(199999), item["context_window"])
+					assert.Equal(t, float64(400000), item["max_context_window"])
 					assert.Equal(t, []any{"low", "medium", "high", "xhigh", "max"}, efforts)
 				case "gpt-6.3-astra", "openai/gpt-6.3-astra":
+					if slug == "gpt-6.3-astra" {
+						assert.Equal(t, float64(192000), item["context_window"], "site pricing takes precedence over the catalog")
+					} else {
+						assert.Equal(t, float64(922000), item["context_window"], "ratio mode ignores both the inactive expression and catalog tiers")
+					}
+					assert.Equal(t, float64(922000), item["max_context_window"])
 					assert.Equal(t, []any{"low", "medium", "high", "xhigh", "max", "persistent"}, efforts)
 					assert.Equal(t, "medium", item["default_reasoning_level"])
 				case "health-deployment", "explicit-mode":
 					assert.Equal(t, []any{"high", "persistent"}, efforts)
 					assert.Equal(t, "high", item["default_reasoning_level"])
+					if slug == "health-deployment" {
+						assert.Equal(t, float64(64000), item["context_window"])
+						assert.Equal(t, float64(256000), item["max_context_window"])
+					} else {
+						assert.Equal(t, float64(32000), item["context_window"])
+						assert.NotContains(t, item, "max_context_window")
+					}
 				case "canonical-only":
 					assert.Equal(t, "Canonical only", item["display_name"])
 					assert.Equal(t, float64(2048), item["context_window"])
+					assert.Equal(t, float64(2048), item["max_context_window"])
 					assert.Equal(t, []any{"text", "audio"}, item["input_modalities"])
 					assert.Equal(t, []any{}, item["supported_reasoning_levels"], "token budgets are not effort levels")
 				case "zz-plain-chat":
 					assert.Equal(t, "disabled", item["shell_type"])
 					assert.Equal(t, float64(8192), item["context_window"])
+					assert.Equal(t, float64(8192), item["max_context_window"])
 					assert.Equal(t, []any{}, item["supported_reasoning_levels"])
 				case "zz-custom-coding":
 					assert.Equal(t, slug, item["display_name"])
 					assert.Equal(t, []any{}, item["supported_reasoning_levels"])
 					assert.Equal(t, []any{"text"}, item["input_modalities"])
 					assert.NotContains(t, item, "context_window")
+					assert.NotContains(t, item, "max_context_window")
 					assert.NotContains(t, item, "default_reasoning_level")
 				}
 				for _, capability := range []string{
@@ -1083,6 +1123,8 @@ func TestListModelsCodexPreservesModelAvailability(t *testing.T) {
 					engine.ServeHTTP(recorder, request)
 
 					require.Equal(t, http.StatusOK, recorder.Code)
+					assert.NotContains(t, recorder.Body.String(), `"context_window"`)
+					assert.NotContains(t, recorder.Body.String(), `"max_context_window"`)
 					var response struct {
 						Data []struct {
 							ID string `json:"id"`

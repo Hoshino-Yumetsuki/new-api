@@ -310,6 +310,57 @@ func extractUsedUsageKeys(prog *vm.Program) map[string]bool {
 	return keys
 }
 
+// FirstContextTierLimit follows the short-input branch of literal len tiers.
+// Other conditions have no single context boundary to advertise to clients.
+func FirstContextTierLimit(expression string) int64 {
+	if !strings.Contains(expression, "len") {
+		return 0
+	}
+	prog, err := CompileFromCache(expression)
+	if err != nil {
+		return 0
+	}
+	var limit int64
+	node := prog.Node()
+	for {
+		if product, ok := node.(*ast.BinaryNode); ok && product.Operator == "*" {
+			// Request multipliers follow the pricing tree.
+			node = product.Left
+			continue
+		}
+		tier, ok := node.(*ast.ConditionalNode)
+		if !ok {
+			return limit
+		}
+		cond, ok := tier.Cond.(*ast.BinaryNode)
+		if !ok {
+			return limit
+		}
+		name, ok := cond.Left.(*ast.IdentifierNode)
+		if !ok || name.Value != "len" {
+			return limit
+		}
+		bound, ok := requestRuleNumber(cond.Right)
+		if !ok || bound <= 0 || bound >= math.MaxInt64 {
+			return limit
+		}
+		switch cond.Operator {
+		case "<", "<=":
+			node = tier.Exp1
+		case ">", ">=":
+			node = tier.Exp2
+		default:
+			return limit
+		}
+		if cond.Operator == "<" || cond.Operator == ">=" {
+			bound = math.Ceil(bound) - 1
+		}
+		if n := int64(bound); n > 0 && (limit == 0 || n < limit) {
+			limit = n
+		}
+	}
+}
+
 // UsedVars returns the set of identifier names referenced by an expression.
 // The result is cached alongside the compiled program. Returns nil for empty input.
 func UsedVars(exprStr string) map[string]bool {
